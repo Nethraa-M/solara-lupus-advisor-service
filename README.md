@@ -17,3 +17,10 @@ curl http://localhost:8000/health
 ```
 
 ### Windows
+python -m venv .venv
+.\.venv\Scripts\activate.bat
+set PYTHONPATH=.
+pip install -r requirements.txt -r test-requirements.txt
+mypy --namespace-packages --disallow-untyped-calls --disallow-untyped-defs --disallow-incomplete-defs --ignore-missing-imports --disallow-any-generics src/
+set GROQ_API_KEY=GROQ_KEY 
+fastapi dev src/main.py

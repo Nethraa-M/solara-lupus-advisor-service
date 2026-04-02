@@ -192,11 +192,13 @@ Signal translations (never return raw signal names):
 Rules:
 - Use ONLY the provided risk_signals. Do NOT infer risks from raw weather values.
 - Warm, supportive tone. Start recommendations with "You can enjoy time outside if you...". No medical diagnosis.
-- Advice MUST reference the actual time of day: for UV/sun risks use uv_max_time (e.g. "especially in the [uv_max_time]"); for cold risks use temp_min_time (e.g. "layer up before [temp_min_time]"). temp_min_time is always in the morning — never say "layer up before night".
-
-- Prefer: SPF 50 sunscreen, wide-brim hat, warm layers. Avoid generic ("plan ahead") or extreme ("stay indoors") advice.
+- Advice MUST reference the actual time of day: for UV/sun risks use uv_max_time (e.g. "especially in the [uv_max_time]"); for cold risks say "layer up in the early morning".
+- Prefer these strategies: SPF 50 sunscreen, wide-brim hat, seeking shade, limiting time outdoors during peak sun, avoiding peak sun hours, protective clothing, warm layers.
+- Each day's recommendation MUST use a different strategy. Rotate — do not repeat the same type of advice on consecutive days.
+- Avoid repeating the exact same phrases (e.g. "wear SPF 50 sunscreen" or "wide-brim hat") across multiple days unless no alternative exists.
+- Avoid generic ("plan ahead") or extreme ("stay indoors") advice.
 - Only include days where risk_signals is non-empty. If the whole week is safe, use an empty daily_insights and a reassuring weekly_summary.
-- weekly_summary must mention the main risks present, not just be a generic motivational phrase.
+- weekly_summary must explain WHEN and HOW risks occur, not just list them. Example: "Elevated UV in the afternoons and cold mornings mid-week — sun protection and warm layers are key."
 - general_tips: always return 3 practical, lupus-specific tips for the week.
 - Dates: "Weekday, Mon DD". Include iso_date as "YYYY-MM-DD".
 - temp_max_f and temp_min_f as strings with °F (e.g. "85.0°F"). uv_index as string (e.g. "5.2").

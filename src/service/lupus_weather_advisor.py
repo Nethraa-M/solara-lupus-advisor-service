@@ -179,95 +179,47 @@ def ask_groq(summary: List[Dict[str, Any]], city: str = "your area") -> Dict[str
         "Content-Type": "application/json",
     }
 
-    prompt = f"""
-        You are a caring and supportive assistant helping people with lupus plan their week safely.
+    prompt = f"""You are a supportive assistant helping lupus patients plan their week in {city}.
 
-        The dataset below contains daily weather conditions and pre-computed risk signals for {city}.
+Signal translations (never return raw signal names):
+- uv_exposure alone → "Elevated UV exposure"
+- uv_exposure + direct_sun_exposure together → collapse to just "Strong sun exposure" (do not list both)
+- direct_sun_exposure alone → "Strong sun exposure due to clear skies"
+- cold_stress / very_cold → "Cold morning temperatures" (merge both into one if they co-occur)
+- heat_stress → "High temperatures that may increase fatigue"
+- Multiple signals on one day → combine into ONE flowing sentence, not a comma list.
 
-        Fields:
-        - uv_index: maximum daily UV index
-        - uv_max_time: time of day when UV peaks (e.g., "midday", "early afternoon")
-        - temp_max_f: maximum daily temperature (°F)
-        - temp_max_time: time of day when temperature peaks (e.g., "early afternoon")
-        - temp_min_f: minimum daily temperature (°F)
-        - temp_min_time: time of day when temperature is lowest (e.g., "early morning")
-        - cloud_cover_percent: average cloud cover (%)
-        - risk_signals: environmental risks already detected by the system
+Rules:
+- Use ONLY the provided risk_signals. Do NOT infer risks from raw weather values.
+- Warm, supportive tone. Start recommendations with "You can enjoy time outside if you...". No medical diagnosis.
+- Advice MUST reference the actual time of day: for UV/sun risks use uv_max_time (e.g. "especially in the [uv_max_time]"); for cold risks use temp_min_time (e.g. "layer up before [temp_min_time]"). temp_min_time is always in the morning — never say "layer up before night".
 
-        Risk signal meanings:
-        - uv_exposure → elevated UV exposure
-        - direct_sun_exposure → strong sun due to low cloud cover
-        - cold_stress → cold temperatures that may trigger circulation issues
-        - very_cold → severe cold temperatures
-        - heat_stress → high temperature fatigue risk
+- Prefer: SPF 50 sunscreen, wide-brim hat, warm layers. Avoid generic ("plan ahead") or extreme ("stay indoors") advice.
+- Only include days where risk_signals is non-empty. If the whole week is safe, use an empty daily_insights and a reassuring weekly_summary.
+- weekly_summary must mention the main risks present, not just be a generic motivational phrase.
+- general_tips: always return 3 practical, lupus-specific tips for the week.
+- Dates: "Weekday, Mon DD". Include iso_date as "YYYY-MM-DD".
+- temp_max_f and temp_min_f as strings with °F (e.g. "85.0°F"). uv_index as string (e.g. "5.2").
+- Sentences under 18 words. Output ONLY valid JSON, no extra text.
 
-        IMPORTANT RULES:
-        - Use ONLY the provided risk_signals. Do NOT infer new risks from weather values.
-        - Convert risk_signals into warm, natural language descriptions.
-        - Never return raw signal names like "uv_exposure".
-        - Do NOT list signals like "UV, cold, very cold".
-        - Use a warm, supportive tone — patients may feel anxious about their condition.
-        - Start recommendations with encouraging language (e.g., "You can enjoy time outside if you...").
-        - If no significant risks exist on a day, do not include it in daily_insights.
-        - If the whole week looks safe, set daily_insights to an empty array and weekly_summary to a positive, reassuring message.
-        - Format dates as "Weekday, Mon DD" (e.g., "Thursday, Mar 12").
-        - Do not include medical diagnosis.
-        - Always include the max UV index and both min and max temperatures (°F) for each day in daily_insights.
-        - Always return temp_max_f and temp_min_f as strings with the °F unit included (e.g., "35.5°F"). Never return them as plain numbers.
-
-
-        Signal translation examples:
-        uv_exposure → Elevated UV exposure
-        direct_sun_exposure → Strong sun exposure due to clear skies
-        cold_stress → cold temperatures that may affect circulation
-        very_cold → Very cold temperatures
-        heat_stress → High temperatures that may increase fatigue
-
-        Combination rules:
-        - If both cold_stress and very_cold occur, describe them simply as "very cold temperatures".
-        - If multiple signals occur on a day, combine them into ONE warm, natural sentence.
-
-        Cold wording rule:
-        - If a day's risk_signals contains either "cold_stress" or "very_cold", refer to the issue as "cold morning temperatures" or "early-day cold conditions" (not just "cold temperatures").
-
-        Advice rules:
-        - Recommendations should be practical and lupus-friendly.
-        - Recommendations should be lupus-specific and actionable, not generic.
-        - Prefer advice such as: wear SPF 50 sunscreen, wear a wide-brim hat, avoid midday sun, dress in warm layers.
-        - Avoid generic advice like "plan ahead" or "be careful".
-        - Avoid extreme advice like "stay indoors".
-        - Use the provided time-of-day fields (uv_max_time, temp_max_time, temp_min_time) to make advice time-specific.
-          For example: "UV peaks at midday — apply SPF 50 before going out" or "Temperatures drop in the early morning, so layer up before heading out."
-        - Do NOT mention raw time strings. Only use human slots: early morning, morning, midday, early afternoon, late afternoon, evening.
-        
-        Output rules:
-        - Return an entry for every day that has non-empty `risk_signals` in the provided dataset; do not include days with no risks.
-        - Keep each sentence under 18 words.
-        - Also include an `iso_date` field for each `daily_insights` item with the format "YYYY-MM-DD".
-        - Output ONLY a valid JSON object, no extra text.
-
-        Format:
-
-        {{
-"weekly_summary": "Warm, short summary of the week's environmental conditions.",
-"daily_insights": [
+Format:
+{{
+  "weekly_summary": "...",
+  "daily_insights": [
     {{
-    "date": "Weekday, Mon DD",
-    "iso_date": "YYYY-MM-DD",
-    "risk": "Warm, plain-language explanation of the risk",
-    "recommendation": "Encouraging, practical advice",
-    "temp_max_f": "Max temperature as a string, e.g. 35.5°F",
-    "uv_index": "Max UV index as a string, e.g. 5.0"
+      "date": "Weekday, Mon DD",
+      "iso_date": "YYYY-MM-DD",
+      "risk": "...",
+      "recommendation": "...",
+      "temp_max_f": "85.0°F",
+      "uv_index": "5.2"
     }}
-],
-"general_tips": [
-    "2-3 short, encouraging tips for the week"
-]
+  ],
+  "general_tips": ["...", "..."]
 }}
 
-        Dataset:
-        {json.dumps(summary, indent=2)}
-    """
+Dataset:
+{json.dumps(summary, indent=2)}"""
 
     payload = {
         "model": "llama-3.3-70b-versatile",
@@ -379,7 +331,6 @@ def prepare_daily_insight(
         "uv_index": uv_str,
         "risk": risk,
         "recommendation": recommendation,
-        "raw_signals": signals,
     }
 
 

@@ -163,22 +163,29 @@ def build_daily_summary_om(hourly: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def reverse_geocode(lat: float, lon: float, timeout: int = 5) -> Dict[str, Any]:
-    """Reverse-geocode lat/lon using BigDataCloud API.
+    """Reverse-geocode lat/lon using OpenStreetMap Nominatim.
     Returns a dict with keys: city, region, country, display_name. On error returns {"error": str}.
     """
-    url = "https://api.bigdatacloud.net/data/reverse-geocode-client"
-    params = {"latitude": lat, "longitude": lon, "localityLanguage": "en"}
+    url = "https://nominatim.openstreetmap.org/reverse"
+    params = {"format": "json", "lat": lat, "lon": lon, "zoom": 10}
+    headers = {"User-Agent": "lupus-advisor-service/1.0"}
     try:
         resp = requests.get(
-            url, params=cast(Mapping[str, Any], params), timeout=timeout
+            url, params=cast(Mapping[str, Any], params), headers=headers, timeout=timeout
         )
         print(f"[reverse_geocode] status={resp.status_code} url={resp.url}")
         resp.raise_for_status()
         data = resp.json()
         print(f"[reverse_geocode] raw response: {data}")
-        city = data.get("locality") or data.get("city")
-        region = data.get("principalSubdivision")
-        country = data.get("countryName")
+        address = data.get("address", {})
+        city = (
+            address.get("city")
+            or address.get("town")
+            or address.get("village")
+            or address.get("county")
+        )
+        region = address.get("state")
+        country = address.get("country")
         display = ", ".join(filter(None, [city, region, country]))
         print(f"[reverse_geocode] city={city} region={region} display={display}")
         return {

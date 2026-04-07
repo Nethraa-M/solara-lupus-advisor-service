@@ -26,14 +26,41 @@ async def health() -> JSONResponse:
 @app.post("/recommendation")
 async def process_recommendation(location: Location) -> JSONResponse:
     try:
-        weather = advisor.get_openmeteo_weather(location.latitude, location.longitude)
-        hourly = weather.get("hourly", {})
-        if not hourly:
-            return JSONResponse(
-                status_code=500, content={"error": "No hourly weather data available."}
+        # Try Open-Meteo first and fall back to WeatherAPI on rate limit
+        try:
+            weather = advisor.get_openmeteo_weather(
+                location.latitude, location.longitude
             )
+            hourly = weather.get("hourly", {})
+            if not hourly:
+                raise RuntimeError("No hourly weather data available.")
+            summary = advisor.build_daily_summary_om(hourly)
+        except Exception as e:
+            is_rate_limit = (
+                "rate limit" in str(e).lower()
+                or "429" in str(e)
+                or "too many requests" in str(e).lower()
+                or (
+                    hasattr(e, "response")
+                    and getattr(e.response, "status_code", None) == 429
+                )
+            )
+            if not is_rate_limit:
+                raise
+            print(
+                "[/recommendation] Open-Meteo rate-limited — falling back to WeatherAPI"
+            )
+            weather = advisor.get_weatherapi_weather(
+                location.latitude, location.longitude
+            )
+            forecastday = weather.get("forecast", {}).get("forecastday", [])
+            if not forecastday:
+                return JSONResponse(
+                    status_code=500, content={"error": "No forecast data available."}
+                )
+            summary = advisor.build_daily_summary(forecastday)
 
-        summary = advisor.build_daily_summary(hourly)
+        print("[/recommendation] summary before Groq:", summary)
         analysis = advisor.ask_groq(summary)
         if isinstance(analysis, dict) and analysis.get("error"):
             return JSONResponse(status_code=502, content=analysis)

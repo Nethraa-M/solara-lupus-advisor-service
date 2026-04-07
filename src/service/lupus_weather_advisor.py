@@ -1,6 +1,7 @@
 import os
 import json
-import requests
+import time
+import requests  # type: ignore[import-untyped]
 from datetime import datetime
 from collections import defaultdict
 import statistics
@@ -15,7 +16,48 @@ HOT_RISK = 85
 LOW_CLOUD = 40
 
 
-def get_openmeteo_weather(lat: float, lon: float, timeout: int = 10) -> Dict[str, Any]:
+def get_weatherapi_weather(
+    lat: float, lon: float, timeout: int = 10, max_retries: int = 3
+) -> Dict[str, Any]:
+    api_key = os.getenv("WEATHER_API_KEY")
+    if not api_key:
+        raise RuntimeError("WEATHER_API_KEY environment variable is not set")
+
+    url = "http://api.weatherapi.com/v1/forecast.json"
+    params = {
+        "key": api_key,
+        "q": f"{lat},{lon}",
+        "days": 7,
+        "aqi": "no",
+        "alerts": "no",
+    }
+    for attempt in range(max_retries):
+        resp = requests.get(
+            url, params=cast(Mapping[str, Any], params), timeout=timeout
+        )
+        if resp.status_code == 429:
+            if attempt < max_retries - 1:
+                time.sleep(2**attempt)
+                continue
+            resp.raise_for_status()
+        resp.raise_for_status()
+        try:
+            data = resp.json()
+        except ValueError:
+            raise RuntimeError(
+                f"WeatherAPI returned non-JSON response: {resp.text[:200]}"
+            )
+        if "error" in data:
+            code = data["error"].get("code")
+            msg = data["error"].get("message", "Unknown error")
+            raise RuntimeError(f"WeatherAPI error {code}: {msg}")
+        return data
+    raise RuntimeError("WeatherAPI rate limit exceeded after retries")
+
+
+def get_openmeteo_weather(
+    lat: float, lon: float, timeout: int = 10, max_retries: int = 3
+) -> Dict[str, Any]:
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
         "latitude": lat,
@@ -25,12 +67,99 @@ def get_openmeteo_weather(lat: float, lon: float, timeout: int = 10) -> Dict[str
         "timezone": "auto",
         "temperature_unit": "fahrenheit",
     }
-    resp = requests.get(url, params=cast(Mapping[str, Any], params), timeout=timeout)
-    resp.raise_for_status()
-    try:
-        return resp.json()
-    except ValueError:
-        raise RuntimeError(f"Open-Meteo returned non-JSON response: {resp.text[:200]}")
+    for attempt in range(max_retries):
+        resp = requests.get(
+            url, params=cast(Mapping[str, Any], params), timeout=timeout
+        )
+        if resp.status_code == 429:
+            if attempt < max_retries - 1:
+                time.sleep(2**attempt)
+                continue
+            resp.raise_for_status()
+        resp.raise_for_status()
+        try:
+            data = resp.json()
+        except ValueError:
+            raise RuntimeError(
+                f"Open-Meteo returned non-JSON response: {resp.text[:200]}"
+            )
+        return data
+    raise RuntimeError("Open-Meteo rate limit exceeded after retries")
+
+
+def build_daily_summary_om(hourly: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Aggregate hourly Open-Meteo data into daily risk summaries."""
+    times = cast(List[str], hourly.get("time", []))
+    uv = cast(List[Optional[float]], hourly.get("uv_index", []))
+    cloud = cast(List[Optional[float]], hourly.get("cloud_cover", []))
+    temp = cast(List[Optional[float]], hourly.get("temperature_2m", []))
+    daily: DefaultDict[str, Dict[str, List[Any]]] = defaultdict(
+        lambda: {"uv": [], "cloud": [], "temp": []}
+    )
+    for i in range(len(times)):
+        date = times[i][:10]
+        t = times[i]
+        if uv and uv[i] is not None:
+            daily[date]["uv"].append((uv[i], t))
+        if cloud and cloud[i] is not None:
+            daily[date]["cloud"].append((cloud[i], t))
+        if temp and temp[i] is not None:
+            daily[date]["temp"].append((temp[i], t))
+
+    summary = []
+    for date in sorted(daily.keys()):
+        uv_pairs = [(v, t) for v, t in daily[date]["uv"] if v is not None]
+        cloud_pairs = [(v, t) for v, t in daily[date]["cloud"] if v is not None]
+        cloud_vals = [v for v, _ in cloud_pairs]
+        temp_pairs = [(v, t) for v, t in daily[date]["temp"] if v is not None]
+        if not (uv_pairs and temp_pairs and cloud_vals):
+            continue
+        uv_max_val, uv_max_ts = max(uv_pairs, key=lambda x: x[0])
+        temp_max_val, temp_max_ts = max(temp_pairs, key=lambda x: x[0])
+        temp_min_val, temp_min_ts = min(temp_pairs, key=lambda x: x[0])
+        uv_max = round(uv_max_val, 1)
+        temp_max = round(temp_max_val, 1)
+        temp_min = round(temp_min_val, 1)
+        cloud_avg = round(statistics.mean(cloud_vals), 1)
+        cloud_by_ts = {t: float(v) for v, t in cloud_pairs}
+        cloud_at_uv_peak = cloud_by_ts.get(uv_max_ts, cloud_avg)
+        try:
+            uv_max_time = _hour_to_slot(datetime.fromisoformat(uv_max_ts).hour)
+        except Exception:
+            uv_max_time = uv_max_ts
+        try:
+            temp_max_time = _hour_to_slot(datetime.fromisoformat(temp_max_ts).hour)
+        except Exception:
+            temp_max_time = temp_max_ts
+        try:
+            temp_min_time = _hour_to_slot(datetime.fromisoformat(temp_min_ts).hour)
+        except Exception:
+            temp_min_time = temp_min_ts
+        risk_signals = []
+        if uv_max >= UV_RISK:
+            risk_signals.append("uv_exposure")
+        if temp_min <= VERY_COLD_RISK:
+            risk_signals.append("very_cold")
+        elif temp_min <= COLD_RISK:
+            risk_signals.append("cold_stress")
+        if temp_max >= HOT_RISK:
+            risk_signals.append("heat_stress")
+        if cloud_at_uv_peak <= LOW_CLOUD and uv_max >= UV_RISK:
+            risk_signals.append("direct_sun_exposure")
+        summary.append(
+            {
+                "date": date,
+                "uv_index": uv_max,
+                "uv_max_time": uv_max_time,
+                "temp_max_f": temp_max,
+                "temp_max_time": temp_max_time,
+                "temp_min_f": temp_min,
+                "temp_min_time": temp_min_time,
+                "cloud_cover_percent": cloud_avg,
+                "risk_signals": risk_signals,
+            }
+        )
+    return summary
 
 
 def reverse_geocode(lat: float, lon: float, timeout: int = 5) -> Dict[str, Any]:
@@ -93,30 +222,30 @@ def _hour_to_slot(hour: int) -> str:
     return "night"
 
 
-def build_daily_summary(hourly: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Aggregate hourly Open-Meteo data into daily risk summaries. Returns a list of dicts."""
-    times = cast(List[str], hourly.get("time", []))
-    uv = cast(List[Optional[float]], hourly.get("uv_index", []))
-    cloud = cast(List[Optional[float]], hourly.get("cloud_cover", []))
-    temp = cast(List[Optional[float]], hourly.get("temperature_2m", []))
-    daily: DefaultDict[str, Dict[str, List[Any]]] = defaultdict(
-        lambda: {"uv": [], "cloud": [], "temp": []}
-    )
-    for i in range(len(times)):
-        date = times[i][:10]
-        t = times[i]
-        if uv and uv[i] is not None:
-            daily[date]["uv"].append((uv[i], t))
-        if cloud and cloud[i] is not None:
-            daily[date]["cloud"].append(cloud[i])
-        if temp and temp[i] is not None:
-            daily[date]["temp"].append((temp[i], t))
-
+def build_daily_summary(forecastday: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Aggregate weatherapi.com hourly data into daily risk summaries. Returns a list of dicts."""
     summary = []
-    for date in sorted(daily.keys()):
-        uv_pairs = [(v, t) for v, t in daily[date]["uv"] if v is not None]
-        cloud_vals = [v for v in daily[date]["cloud"] if v is not None]
-        temp_pairs = [(v, t) for v, t in daily[date]["temp"] if v is not None]
+    for day in forecastday:
+        date = day.get("date", "")
+        hours = cast(List[Dict[str, Any]], day.get("hour", []))
+        if not hours:
+            continue
+
+        uv_pairs: List[tuple[Any, str]] = []
+        temp_pairs: List[tuple[Any, str]] = []
+        cloud_vals: List[float] = []
+
+        for h in hours:
+            t = h.get("time", "")  # "2026-04-06 00:00"
+            uv_val = h.get("uv")
+            temp_val = h.get("temp_f")
+            cloud_val = h.get("cloud")
+            if uv_val is not None:
+                uv_pairs.append((uv_val, t))
+            if temp_val is not None:
+                temp_pairs.append((temp_val, t))
+            if cloud_val is not None:
+                cloud_vals.append(cloud_val)
 
         if not (uv_pairs and temp_pairs and cloud_vals):
             continue
@@ -125,21 +254,27 @@ def build_daily_summary(hourly: Dict[str, Any]) -> List[Dict[str, Any]]:
         temp_max_val, temp_max_ts = max(temp_pairs, key=lambda x: x[0])
         temp_min_val, temp_min_ts = min(temp_pairs, key=lambda x: x[0])
 
-        uv_max = round(uv_max_val, 1)
-        temp_max = round(temp_max_val, 1)
-        temp_min = round(temp_min_val, 1)
+        uv_max = round(float(uv_max_val), 1)
+        temp_max = round(float(temp_max_val), 1)
+        temp_min = round(float(temp_min_val), 1)
         cloud_avg = round(statistics.mean(cloud_vals), 1)
 
         try:
-            uv_max_time = _hour_to_slot(datetime.fromisoformat(uv_max_ts).hour)
+            uv_max_time = _hour_to_slot(
+                datetime.strptime(uv_max_ts, "%Y-%m-%d %H:%M").hour
+            )
         except Exception:
             uv_max_time = uv_max_ts
         try:
-            temp_max_time = _hour_to_slot(datetime.fromisoformat(temp_max_ts).hour)
+            temp_max_time = _hour_to_slot(
+                datetime.strptime(temp_max_ts, "%Y-%m-%d %H:%M").hour
+            )
         except Exception:
             temp_max_time = temp_max_ts
         try:
-            temp_min_time = _hour_to_slot(datetime.fromisoformat(temp_min_ts).hour)
+            temp_min_time = _hour_to_slot(
+                datetime.strptime(temp_min_ts, "%Y-%m-%d %H:%M").hour
+            )
         except Exception:
             temp_min_time = temp_min_ts
 

@@ -1,7 +1,7 @@
 import os
 import json
 import time
-import requests  # type: ignore[import-untyped]
+import requests
 from datetime import datetime
 from collections import defaultdict
 import statistics
@@ -172,12 +172,15 @@ def reverse_geocode(lat: float, lon: float, timeout: int = 5) -> Dict[str, Any]:
         resp = requests.get(
             url, params=cast(Mapping[str, Any], params), timeout=timeout
         )
+        print(f"[reverse_geocode] status={resp.status_code} url={resp.url}")
         resp.raise_for_status()
         data = resp.json()
+        print(f"[reverse_geocode] raw response: {data}")
         city = data.get("locality") or data.get("city")
         region = data.get("principalSubdivision")
         country = data.get("countryName")
         display = ", ".join(filter(None, [city, region, country]))
+        print(f"[reverse_geocode] city={city} region={region} display={display}")
         return {
             "city": city,
             "region": region,
@@ -185,6 +188,7 @@ def reverse_geocode(lat: float, lon: float, timeout: int = 5) -> Dict[str, Any]:
             "display_name": display,
         }
     except Exception as e:
+        print(f"[reverse_geocode] error: {e}")
         return {"error": str(e)}
 
 

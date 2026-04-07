@@ -1,6 +1,5 @@
 import os
 import json
-import time
 import requests
 from datetime import datetime
 from collections import defaultdict
@@ -17,7 +16,7 @@ LOW_CLOUD = 40
 
 
 def get_weatherapi_weather(
-    lat: float, lon: float, timeout: int = 10, max_retries: int = 3
+    lat: float, lon: float, timeout: int = 10
 ) -> Dict[str, Any]:
     api_key = os.getenv("WEATHER_API_KEY")
     if not api_key:
@@ -31,32 +30,23 @@ def get_weatherapi_weather(
         "aqi": "no",
         "alerts": "no",
     }
-    for attempt in range(max_retries):
-        resp = requests.get(
-            url, params=cast(Mapping[str, Any], params), timeout=timeout
+    resp = requests.get(url, params=cast(Mapping[str, Any], params), timeout=timeout)
+    resp.raise_for_status()
+    try:
+        data = resp.json()
+    except ValueError:
+        raise RuntimeError(
+            f"WeatherAPI returned non-JSON response: {resp.text[:200]}"
         )
-        if resp.status_code == 429:
-            if attempt < max_retries - 1:
-                time.sleep(2**attempt)
-                continue
-            resp.raise_for_status()
-        resp.raise_for_status()
-        try:
-            data = resp.json()
-        except ValueError:
-            raise RuntimeError(
-                f"WeatherAPI returned non-JSON response: {resp.text[:200]}"
-            )
-        if "error" in data:
-            code = data["error"].get("code")
-            msg = data["error"].get("message", "Unknown error")
-            raise RuntimeError(f"WeatherAPI error {code}: {msg}")
-        return data
-    raise RuntimeError("WeatherAPI rate limit exceeded after retries")
+    if "error" in data:
+        code = data["error"].get("code")
+        msg = data["error"].get("message", "Unknown error")
+        raise RuntimeError(f"WeatherAPI error {code}: {msg}")
+    return data
 
 
 def get_openmeteo_weather(
-    lat: float, lon: float, timeout: int = 10, max_retries: int = 3
+    lat: float, lon: float, timeout: int = 10
 ) -> Dict[str, Any]:
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
@@ -67,24 +57,15 @@ def get_openmeteo_weather(
         "timezone": "auto",
         "temperature_unit": "fahrenheit",
     }
-    for attempt in range(max_retries):
-        resp = requests.get(
-            url, params=cast(Mapping[str, Any], params), timeout=timeout
+    resp = requests.get(url, params=cast(Mapping[str, Any], params), timeout=timeout)
+    resp.raise_for_status()
+    try:
+        data = resp.json()
+    except ValueError:
+        raise RuntimeError(
+            f"Open-Meteo returned non-JSON response: {resp.text[:200]}"
         )
-        if resp.status_code == 429:
-            if attempt < max_retries - 1:
-                time.sleep(2**attempt)
-                continue
-            resp.raise_for_status()
-        resp.raise_for_status()
-        try:
-            data = resp.json()
-        except ValueError:
-            raise RuntimeError(
-                f"Open-Meteo returned non-JSON response: {resp.text[:200]}"
-            )
-        return data
-    raise RuntimeError("Open-Meteo rate limit exceeded after retries")
+    return data
 
 
 def build_daily_summary_om(hourly: Dict[str, Any]) -> List[Dict[str, Any]]:

@@ -55,7 +55,6 @@ def _transform_papers(papers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     Transform raw database papers.
     """
     json_fields = ['authors', 'key_findings', 'discussion_points', 'tags', 'publication_types']
-    date_fields = ['publication_date']
     
     papers_list = []
     for paper in papers:
@@ -67,11 +66,13 @@ def _transform_papers(papers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 except (json.JSONDecodeError, TypeError):
                     pass
         
-        # Convert date objects to ISO strings
-        for date_field in date_fields:
-            if date_field in paper and paper[date_field]:
-                if isinstance(paper[date_field], (date, datetime)):
-                    paper[date_field] = paper[date_field].isoformat()
+        # Convert publication_date to ISO string
+        if 'publication_date' in paper and paper['publication_date']:
+            if isinstance(paper['publication_date'], (date, datetime)):
+                paper['publication_date'] = paper['publication_date'].isoformat()
+        
+        paper.pop('created_at', None)
+        paper.pop('updated_at', None)
         
         papers_list.append(paper)
     

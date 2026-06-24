@@ -1,7 +1,8 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 from src.models.location import Location
 from src.service import lupus_weather_advisor as advisor
+from src.service import lupus_research_advisor as research_advisor
 
 app = FastAPI()
 
@@ -76,5 +77,19 @@ async def process_recommendation(location: Location) -> JSONResponse:
         }
 
         return JSONResponse(status_code=200, content=response)
+    except Exception as e:
+        return JSONResponse(status_code=500, content=dict(msg=str(e)))
+
+
+@app.get("/research-papers")
+async def get_research_papers(
+    page: int = Query(1, ge=1, description="Page number")
+) -> JSONResponse:
+    """
+    Get research papers from database.
+    """
+    try:
+        result = research_advisor.get_paginated_papers(page=page, page_size=20)
+        return JSONResponse(status_code=200, content=result)
     except Exception as e:
         return JSONResponse(status_code=500, content=dict(msg=str(e)))

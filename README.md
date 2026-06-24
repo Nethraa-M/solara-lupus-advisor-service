@@ -18,7 +18,10 @@ curl http://localhost:8000/health
 
 ### Environment Variables
 - `GROQ_API_KEY` — Groq API key
-- `WEATHER_API_KEY` — WeatherAPI key 
+- `WEATHER_API_KEY` — WeatherAPI key
+- `SEMANTIC_SCHOLAR_API_KEY` — Semantic Scholar API key 
+- `DATABASE_URL` — PostgreSQL connection string
+  - `DATABASE_URL=postgresql://lupus_advisor_user:password@database/lupus_advisor_db`
 
 ### Windows
 python -m venv .venv
@@ -29,3 +32,6 @@ mypy --namespace-packages --disallow-untyped-calls --disallow-untyped-defs --dis
 set GROQ_API_KEY=GROQ_KEY
 set WEATHER_API_KEY=WEATHER_API_KEY
 fastapi dev src/main.py
+
+### Run fetch papers
+python src\service\fetch_papers.py

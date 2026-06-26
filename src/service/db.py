@@ -51,9 +51,9 @@ def save_paper(paper: ResearchPaper) -> bool:
         query = """
             INSERT INTO research_papers 
             (paper_id, title, url, abstract, publication_date, authors,
-             publication_types, venue, citation_count, ai_summary, key_findings, 
+             publication_types, venue, citation_count, influential_citation_count, ai_summary, key_findings, 
              discussion_points, tags)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """
         
         cur.execute(query, (
@@ -66,6 +66,7 @@ def save_paper(paper: ResearchPaper) -> bool:
             paper.publication_types if paper.publication_types else [],
             paper.venue,
             paper.citation_count,
+            paper.influential_citation_count,
             paper.ai_summary,
             paper.key_findings if paper.key_findings else [],
             paper.discussion_points if paper.discussion_points else [],
@@ -110,7 +111,7 @@ def get_articles(limit: int = 10, offset: int = 0) -> Optional[List]:
         cur = conn.cursor()
         query = """
             SELECT * FROM research_papers
-            ORDER BY publication_date DESC, citation_count DESC
+            ORDER BY publication_date DESC, influential_citation_count DESC, citation_count DESC
             LIMIT %s OFFSET %s
         """
         cur.execute(query, (limit, offset))

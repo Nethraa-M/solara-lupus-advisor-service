@@ -185,7 +185,7 @@ def search_semantic_scholar(
         while retry_count < max_retries:
             params = {
                 "query": query,
-                "fields": "paperId,title,url,abstract,publicationDate,authors,publicationTypes,venue,citationCount,openAccessPdf",
+                "fields": "paperId,title,url,abstract,publicationDate,authors,publicationTypes,venue,citationCount,influentialCitationCount,openAccessPdf",
                 "year": year_range,
                 "fieldsOfStudy": "Medicine",
                 "publicationTypes": "Review,JournalArticle,ClinicalTrial,MetaAnalysis",
@@ -295,6 +295,7 @@ def process_paper(paper_data: Dict[str, Any]) -> Optional[ResearchPaper]:
         publication_types=pub_types if pub_types else None,
         venue=paper_data.get("venue"),
         citation_count=paper_data.get("citationCount"),
+        influential_citation_count=paper_data.get("influentialCitationCount"),
     )
     
     # Groq summarization
@@ -386,8 +387,6 @@ def main():
                     print(f"  • {point}")
             if paper.tags:
                 print(f"Tags: {', '.join(paper.tags)}")
-        
-        print(f"Fetched: {paper.fetched_at}")
 
 
 if __name__ == "__main__":

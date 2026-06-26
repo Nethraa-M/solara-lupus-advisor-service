@@ -16,6 +16,7 @@ class ResearchPaper:
     publication_types: Optional[List[str]] = None
     venue: Optional[str] = None
     citation_count: Optional[int] = None
+    influential_citation_count: Optional[int] = None
     
     ai_summary: Optional[str] = None
     key_findings: Optional[List[str]] = None

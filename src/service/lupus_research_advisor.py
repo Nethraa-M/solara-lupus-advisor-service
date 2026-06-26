@@ -71,6 +71,7 @@ def _transform_papers(papers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             if isinstance(paper['publication_date'], (date, datetime)):
                 paper['publication_date'] = paper['publication_date'].isoformat()
         
+        # Remove internal timestamp fields
         paper.pop('created_at', None)
         paper.pop('updated_at', None)
         

@@ -35,7 +35,7 @@ def paper_exists(paper_id: str) -> bool:
         conn.close()
         return result is not None
     except Exception as e:
-        print(f"ERROR checking if paper exists: {e}")
+        print(f"Error checking if paper exists: {e}")
         conn.close()
         return False
 
@@ -79,7 +79,7 @@ def save_paper(paper: ResearchPaper) -> bool:
         return True
         
     except Exception as e:
-        print(f"ERROR saving paper {paper.paper_id}: {e}")
+        print(f"Error saving paper {paper.paper_id}: {e}")
         conn.rollback()
         return False
     finally:
@@ -99,9 +99,9 @@ def test_connection() -> bool:
         return False
 
 
-def get_articles(limit: int = 10, offset: int = 0) -> Optional[List]:
+def get_articles(limit: int = 10, offset: int = 0, search: str = "") -> Optional[List]:
     """
-    Retrieve articles from database with pagination.
+    Retrieve articles from database with pagination and optional search.
     """
     conn = get_connection()
     if not conn:
@@ -109,12 +109,18 @@ def get_articles(limit: int = 10, offset: int = 0) -> Optional[List]:
     
     try:
         cur = conn.cursor()
-        query = """
-            SELECT * FROM research_papers
-            ORDER BY publication_date DESC, influential_citation_count DESC, citation_count DESC
-            LIMIT %s OFFSET %s
-        """
-        cur.execute(query, (limit, offset))
+        query = "SELECT * FROM research_papers"
+        params = []
+        
+        if search.strip():
+            search_term = f"%{search.strip()}%"
+            query += " WHERE LOWER(title) LIKE LOWER(%s) OR LOWER(abstract) LIKE LOWER(%s) OR LOWER(array_to_string(tags, ',')) LIKE LOWER(%s)"
+            params = [search_term, search_term, search_term]
+        
+        query += " ORDER BY publication_date DESC, influential_citation_count DESC, citation_count DESC LIMIT %s OFFSET %s"
+        params.extend([limit, offset])
+        
+        cur.execute(query, tuple(params))
         
         columns = [desc[0] for desc in cur.description]
         
@@ -126,14 +132,14 @@ def get_articles(limit: int = 10, offset: int = 0) -> Optional[List]:
         conn.close()
         return results
     except Exception as e:
-        print(f"ERROR fetching articles: {e}")
+        print(f"error fetching articles: {e}")
         conn.close()
         return None
 
 
-def get_articles_count() -> int:
+def get_articles_count(search: str = "") -> int:
     """
-    Get total count of articles in database.
+    Get total count of articles in database with optional search filter.
     """
     conn = get_connection()
     if not conn:
@@ -141,13 +147,21 @@ def get_articles_count() -> int:
     
     try:
         cur = conn.cursor()
-        cur.execute("SELECT COUNT(*) FROM research_papers")
+        query = "SELECT COUNT(*) FROM research_papers"
+        params = []
+        
+        if search.strip():
+            search_term = f"%{search.strip()}%"
+            query += " WHERE LOWER(title) LIKE LOWER(%s) OR LOWER(abstract) LIKE LOWER(%s) OR LOWER(array_to_string(tags, ',')) LIKE LOWER(%s)"
+            params = [search_term, search_term, search_term]
+        
+        cur.execute(query, tuple(params) if params else ())
         result = cur.fetchone()
         cur.close()
         conn.close()
         return result[0] if result else 0
     except Exception as e:
-        print(f"ERROR counting articles: {e}")
+        print(f"error counting articles: {e}")
         conn.close()
         return 0
 

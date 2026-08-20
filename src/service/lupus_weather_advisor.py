@@ -1,10 +1,12 @@
 import os
 import json
 import requests
+from dataclasses import dataclass, asdict
 from datetime import datetime
 from collections import defaultdict
 import statistics
 import re
+import time
 from typing import Optional, List, Dict, Any, Mapping, DefaultDict, cast
 
 # Default lupus environmental thresholds - we will get the uv sensitivity from user profile when we build
@@ -13,6 +15,28 @@ COLD_RISK = 32
 VERY_COLD_RISK = COLD_RISK - 10
 HOT_RISK = 85
 LOW_CLOUD = 40
+
+
+@dataclass
+class GeoLocation:
+    city: Optional[str] = None
+    region: Optional[str] = None
+    country: Optional[str] = None
+    display_name: str = ""
+    error: Optional[str] = None
+
+
+@dataclass
+class DailySummary:
+    date: str
+    uv_index: float
+    uv_max_time: str
+    temp_max_f: float
+    temp_max_time: str
+    temp_min_f: float
+    temp_min_time: str
+    cloud_cover_percent: float
+    risk_signals: List[str]
 
 
 def get_weatherapi_weather(
@@ -48,6 +72,7 @@ def get_weatherapi_weather(
 def get_openmeteo_weather(
     lat: float, lon: float, timeout: int = 10
 ) -> Dict[str, Any]:
+    start = time.time()
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
         "latitude": lat,
@@ -65,11 +90,20 @@ def get_openmeteo_weather(
         raise RuntimeError(
             f"Open-Meteo returned non-JSON response: {resp.text[:200]}"
         )
+    print(f"get_openmeteo_weather: {time.time() - start:.2f}s")
     return data
 
 
-def build_daily_summary_om(hourly: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Aggregate hourly Open-Meteo data into daily risk summaries."""
+def build_daily_summary_om(
+    hourly: Dict[str, Any],
+    uv_risk: float = UV_RISK,
+    cold_risk: float = COLD_RISK,
+    hot_risk: float = HOT_RISK,
+) -> List[DailySummary]:
+    """Aggregate hourly Open Meteo data into daily risk summaries."""
+    start = time.time()
+    very_cold_risk = cold_risk - 10
+    
     times = cast(List[str], hourly.get("time", []))
     uv = cast(List[Optional[float]], hourly.get("uv_index", []))
     cloud = cast(List[Optional[float]], hourly.get("cloud_cover", []))
@@ -87,7 +121,7 @@ def build_daily_summary_om(hourly: Dict[str, Any]) -> List[Dict[str, Any]]:
         if temp and temp[i] is not None:
             daily[date]["temp"].append((temp[i], t))
 
-    summary = []
+    summary: List[DailySummary] = []
     for date in sorted(daily.keys()):
         uv_pairs = [(v, t) for v, t in daily[date]["uv"] if v is not None]
         cloud_pairs = [(v, t) for v, t in daily[date]["cloud"] if v is not None]
@@ -117,36 +151,39 @@ def build_daily_summary_om(hourly: Dict[str, Any]) -> List[Dict[str, Any]]:
         except Exception:
             temp_min_time = temp_min_ts
         risk_signals = []
-        if uv_max >= UV_RISK:
+        if uv_max >= uv_risk:
             risk_signals.append("uv_exposure")
-        if temp_min <= VERY_COLD_RISK:
+        if temp_min <= very_cold_risk:
             risk_signals.append("very_cold")
-        elif temp_min <= COLD_RISK:
+        elif temp_min <= cold_risk:
             risk_signals.append("cold_stress")
-        if temp_max >= HOT_RISK:
+        if temp_max >= hot_risk:
             risk_signals.append("heat_stress")
-        if cloud_at_uv_peak <= LOW_CLOUD and uv_max >= UV_RISK:
+        if cloud_at_uv_peak <= LOW_CLOUD and uv_max >= uv_risk:
             risk_signals.append("direct_sun_exposure")
+        if not risk_signals:
+            continue
         summary.append(
-            {
-                "date": date,
-                "uv_index": uv_max,
-                "uv_max_time": uv_max_time,
-                "temp_max_f": temp_max,
-                "temp_max_time": temp_max_time,
-                "temp_min_f": temp_min,
-                "temp_min_time": temp_min_time,
-                "cloud_cover_percent": cloud_avg,
-                "risk_signals": risk_signals,
-            }
+            DailySummary(
+                date=date,
+                uv_index=uv_max,
+                uv_max_time=uv_max_time,
+                temp_max_f=temp_max,
+                temp_max_time=temp_max_time,
+                temp_min_f=temp_min,
+                temp_min_time=temp_min_time,
+                cloud_cover_percent=cloud_avg,
+                risk_signals=risk_signals,
+            )
         )
+    print(f"build_daily_summary_om: {time.time() - start:.2f}s")
     return summary
 
 
-def reverse_geocode(lat: float, lon: float, timeout: int = 5) -> Dict[str, Any]:
-    """Reverse-geocode lat/lon using OpenStreetMap Nominatim.
-    Returns a dict with keys: city, region, country, display_name. On error returns {"error": str}.
+def reverse_geocode(lat: float, lon: float, timeout: int = 5) -> GeoLocation:
+    """Resolve coordinates to city and region names via Nominatim.
     """
+    start = time.time()
     url = "https://nominatim.openstreetmap.org/reverse"
     params = {"format": "json", "lat": lat, "lon": lon, "zoom": 10}
     headers = {"User-Agent": "lupus-advisor-service/1.0"}
@@ -154,10 +191,9 @@ def reverse_geocode(lat: float, lon: float, timeout: int = 5) -> Dict[str, Any]:
         resp = requests.get(
             url, params=cast(Mapping[str, Any], params), headers=headers, timeout=timeout
         )
-        print(f"[reverse_geocode] status={resp.status_code} url={resp.url}")
+        print(f"reverse_geocode status={resp.status_code} url={resp.url}")
         resp.raise_for_status()
         data = resp.json()
-        print(f"[reverse_geocode] raw response: {data}")
         address = data.get("address", {})
         city = (
             address.get("city")
@@ -168,37 +204,32 @@ def reverse_geocode(lat: float, lon: float, timeout: int = 5) -> Dict[str, Any]:
         region = address.get("state")
         country = address.get("country")
         display = ", ".join(filter(None, [city, region, country]))
-        print(f"[reverse_geocode] city={city} region={region} display={display}")
-        return {
-            "city": city,
-            "region": region,
-            "country": country,
-            "display_name": display,
-        }
+        print(f"city={city} region={region} display={display}")
+        print(f"reverse_geocode: {time.time() - start:.2f}s")
+        return GeoLocation(city=city, region=region, country=country, display_name=display)
     except Exception as e:
-        print(f"[reverse_geocode] error: {e}")
-        return {"error": str(e)}
+        print(f"error: {e}")
+        print(f"reverse_geocode (with error): {time.time() - start:.2f}s")
+        return GeoLocation(error=str(e))
 
 
 def get_location_label(lat: float, lon: float) -> str:
-    """Return a 'City, State' label for lat/lon, falling back to 'lat,lon'."""
+    """Return a City, State label for lat/lon, falling back to lat,lon."""
     try:
         geo = reverse_geocode(lat, lon)
-        if isinstance(geo, dict) and not geo.get("error"):
-            city = geo.get("city")
-            state = geo.get("region")
-            if city and state:
-                return f"{city}, {state}"
-            if geo.get("display_name"):
-                parts = [p.strip() for p in geo["display_name"].split(",")]
-                return ", ".join(parts[:2]) if len(parts) >= 2 else geo["display_name"]
+        if not geo.error:
+            if geo.city and geo.region:
+                return f"{geo.city}, {geo.region}"
+            if geo.display_name:
+                parts = [p.strip() for p in geo.display_name.split(",")]
+                return ", ".join(parts[:2]) if len(parts) >= 2 else geo.display_name
     except Exception:
         pass
     return f"{lat},{lon}"
 
 
 def _hour_to_slot(hour: int) -> str:
-    """Convert an hour (0-23) to a human-readable time-of-day slot."""
+    """Convert an hour (0-23) to a human readable time."""
     if hour < 6:
         return "early morning"
     if hour < 10:
@@ -214,9 +245,62 @@ def _hour_to_slot(hour: int) -> str:
     return "night"
 
 
-def build_daily_summary(forecastday: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Aggregate weatherapi.com hourly data into daily risk summaries. Returns a list of dicts."""
-    summary = []
+def signals_to_risk_text(risk_signals: List[str]) -> str:
+    """Convert backend risk signals into user readable text."""
+
+    has_uv = "uv_exposure" in risk_signals
+    has_direct_sun = "direct_sun_exposure" in risk_signals
+    has_heat = "heat_stress" in risk_signals
+    has_cold = "cold_stress" in risk_signals
+    has_very_cold = "very_cold" in risk_signals
+
+    if has_uv and has_direct_sun and has_heat:
+        return "Strong sun exposure and high temperatures that may increase fatigue"
+
+    if has_uv and has_direct_sun and (has_cold or has_very_cold):
+        return "Strong sun exposure and cold morning temperatures"
+
+    if has_uv and has_direct_sun:
+        return "Strong sun exposure"
+
+    if has_uv and has_heat:
+        return "Elevated UV exposure and high temperatures that may increase fatigue"
+
+    if has_uv and (has_cold or has_very_cold):
+        return "Elevated UV exposure and cold morning temperatures"
+
+    if has_heat and (has_cold or has_very_cold):
+        return "Cold morning temperatures and high daytime temperatures"
+
+    if has_uv:
+        return "Elevated UV exposure"
+
+    if has_heat:
+        return "High temperatures that may increase fatigue"
+
+    if has_very_cold:
+        return "Very cold morning temperatures"
+
+    if has_cold:
+        return "Cold morning temperatures"
+
+    return ""
+
+
+def build_daily_summary(
+    forecastday: List[Dict[str, Any]],
+    uv_risk: float = UV_RISK,
+    cold_risk: float = COLD_RISK,
+    hot_risk: float = HOT_RISK,
+) -> List[DailySummary]:
+    """Aggregate weatherapi.com hourly data into daily risk summaries."""
+    start = time.time()
+    print(f"build_daily_summary Using thresholds - UV: {uv_risk}, Cold: {cold_risk}°F, Hot: {hot_risk}°F")
+    very_cold_risk = cold_risk - 10
+
+
+    
+    summary: List[DailySummary] = []
     for day in forecastday:
         date = day.get("date", "")
         hours = cast(List[Dict[str, Any]], day.get("hour", []))
@@ -228,7 +312,7 @@ def build_daily_summary(forecastday: List[Dict[str, Any]]) -> List[Dict[str, Any
         cloud_vals: List[float] = []
 
         for h in hours:
-            t = h.get("time", "")  # "2026-04-06 00:00"
+            t = h.get("time", "")
             uv_val = h.get("uv")
             temp_val = h.get("temp_f")
             cloud_val = h.get("cloud")
@@ -271,107 +355,234 @@ def build_daily_summary(forecastday: List[Dict[str, Any]]) -> List[Dict[str, Any
             temp_min_time = temp_min_ts
 
         risk_signals = []
-        if uv_max >= UV_RISK:
+        if uv_max >= uv_risk:
             risk_signals.append("uv_exposure")
-        if temp_min <= VERY_COLD_RISK:
+        if temp_min <= very_cold_risk:
             risk_signals.append("very_cold")
-        elif temp_min <= COLD_RISK:
+        elif temp_min <= cold_risk:
             risk_signals.append("cold_stress")
-        if temp_max >= HOT_RISK:
+        if temp_max >= hot_risk:
             risk_signals.append("heat_stress")
-        if cloud_avg <= LOW_CLOUD and uv_max >= UV_RISK:
+        if cloud_avg <= LOW_CLOUD and uv_max >= uv_risk:
             risk_signals.append("direct_sun_exposure")
+        if not risk_signals:
+            continue
 
         summary.append(
-            {
-                "date": date,
-                "uv_index": uv_max,
-                "uv_max_time": uv_max_time,
-                "temp_max_f": temp_max,
-                "temp_max_time": temp_max_time,
-                "temp_min_f": temp_min,
-                "temp_min_time": temp_min_time,
-                "cloud_cover_percent": cloud_avg,
-                "risk_signals": risk_signals,
-            }
+            DailySummary(
+                date=date,
+                uv_index=uv_max,
+                uv_max_time=uv_max_time,
+                temp_max_f=temp_max,
+                temp_max_time=temp_max_time,
+                temp_min_f=temp_min,
+                temp_min_time=temp_min_time,
+                cloud_cover_percent=cloud_avg,
+                risk_signals=risk_signals,
+            )
         )
+    print(f"build_daily_summary: {time.time() - start:.2f}s")
     return summary
 
 
-def ask_groq(summary: List[Dict[str, Any]], city: str = "your area") -> Dict[str, Any]:
-    url = "https://api.groq.com/openai/v1/chat/completions"
+def togetherai(
+    summary: List[DailySummary],
+    city: str = "your area"
+) -> Dict[str, Any]:
+
+    overall_start = time.time()
+
+    url = "https://api.together.ai/v1/chat/completions"
+
+    together_key = os.getenv("TOGETHER_API_KEY")
+
+    if not together_key:
+        raise RuntimeError(
+            "TOGETHER_API_KEY environment variable is not set"
+        )
+
+    print(f"togetherai using endpoint: {url}")
+    print("togetherai API key configured:", bool(together_key))
 
     headers = {
-        "Authorization": f"Bearer {os.getenv('GROQ_API_KEY')}",
+        "Authorization": f"Bearer {together_key}",
         "Content-Type": "application/json",
     }
 
-    prompt = f"""You are a supportive assistant helping lupus patients plan their week in {city}.
 
-Signal translations (never return raw signal names):
-- uv_exposure alone → "Elevated UV exposure"
-- uv_exposure + direct_sun_exposure together → collapse to just "Strong sun exposure" (do not list both)
-- direct_sun_exposure alone → "Strong sun exposure due to clear skies"
-- cold_stress / very_cold → "Cold morning temperatures" (merge both into one if they co-occur)
-- heat_stress → "High temperatures that may increase fatigue"
-- Multiple signals on one day → combine into ONE flowing sentence, not a comma list.
+    dataset = []
 
-Rules:
-- Use ONLY the provided risk_signals. Do NOT infer risks from raw weather values.
-- Warm, supportive tone. Start recommendations with "You can enjoy time outside if you...". No medical diagnosis.
-- Advice MUST reference the actual time of day: for UV/sun risks use uv_max_time (e.g. "especially in the [uv_max_time]"); for cold risks say "layer up in the early morning".
-- Prefer these strategies: SPF 50 sunscreen, wide-brim hat, seeking shade, limiting time outdoors during peak sun, avoiding peak sun hours, protective clothing, warm layers.
-- Each day's recommendation MUST use a different strategy. Rotate — do not repeat the same type of advice on consecutive days.
-- Avoid repeating the exact same phrases (e.g. "wear SPF 50 sunscreen" or "wide-brim hat") across multiple days unless no alternative exists.
-- Avoid generic ("plan ahead") or extreme ("stay indoors") advice.
-- Only include days where risk_signals is non-empty. If the whole week is safe, use an empty daily_insights and a reassuring weekly_summary.
-- weekly_summary must explain WHEN and HOW risks occur, not just list them. Example: "Elevated UV in the afternoons and cold mornings mid-week — sun protection and warm layers are key."
-- general_tips: always return 3 practical, lupus-specific tips for the week.
-- Dates: "Weekday, Mon DD". Include iso_date as "YYYY-MM-DD".
-- temp_max_f and temp_min_f as strings with °F (e.g. "85.0°F"). uv_index as string (e.g. "5.2").
-- Sentences under 18 words. Output ONLY valid JSON, no extra text.
+    for s in summary:
+        dataset.append({
+            "date": s.date,
+            "uv_index": s.uv_index,
+            "uv_max_time": s.uv_max_time,
+            "temp_max_f": s.temp_max_f,
+            "temp_max_time": s.temp_max_time,
+            "temp_min_f": s.temp_min_f,
+            "temp_min_time": s.temp_min_time,
+            "risk": signals_to_risk_text(s.risk_signals),
+        })
+
+    prompt_start = time.time()
+
+    prompt = f"""
+You are a supportive assistant helping lupus patients plan their week in {city}.
+
+The risk for each day has already been calculated by the backend.
+
+IMPORTANT:
+- Copy the provided risk EXACTLY.
+- Do NOT rewrite, shorten, summarize, or reinterpret the risk.
+- Do NOT infer additional risks from temperature, UV, cloud cover, or other weather values.
+
+Recommendations:
+- Use at most TWO protective actions per day.
+- Keep each recommendation under 20 words.
+- Start every recommendation with: "You can enjoy time outside if you..."
+- Do not provide a medical diagnosis.
+- Base recommendations only on the provided risk and time-of-day information.
+- Do not mention heat precautions unless the provided risk includes high temperatures.
+- For UV or sun risks, use strategies such as: SPF 50 sunscreen, wide-brim hat, seeking shade, limiting time outdoors during peak sun, avoiding peak sun hours, protective clothing.
+- For cold risks, warm layers may ONLY be recommended if the risk contains "Cold morning temperatures" or "Very cold morning temperatures".
+
+Time rules:
+- For UV or sun risks, use uv_max_time.
+- Every UV/sun recommendation MUST include the exact provided uv_max_time phrase.
+- Do NOT invent exact clock ranges such as "12 PM to 4 PM".
+- For cold risks, reference the morning.
+
+Variety:
+- Do not repeat the same primary strategy on consecutive days.
+- Avoid repeating identical phrases across the week.
+
+Weekly summary:
+- Maximum 2 short sentences.
+- Keep it under 35 words.
+- Explain when the main risks occur.
+- Do NOT introduce risks not present in the provided risk fields.
+
+Output ONLY valid JSON.
 
 Format:
+
 {{
   "weekly_summary": "...",
   "daily_insights": [
     {{
-      "date": "Weekday, Mon DD",
       "iso_date": "YYYY-MM-DD",
       "risk": "...",
-      "recommendation": "...",
-      "temp_max_f": "85.0°F",
-      "uv_index": "5.2"
+      "recommendation": "..."
     }}
-  ],
-  "general_tips": ["...", "..."]
+  ]
 }}
 
 Dataset:
-{json.dumps(summary, indent=2)}"""
+{json.dumps(dataset, indent=2)}
+"""
+
+    print(
+        f"togetherai prompt building: "
+        f"{time.time() - prompt_start:.2f}s"
+    )
 
     payload = {
-        "model": "llama-3.3-70b-versatile",
+        "model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
         "messages": [{"role": "user", "content": prompt}],
         "temperature": 0.3,
     }
+    # payload = {
+    #     "model": "Qwen/Qwen3.5-9B",
+    #     "messages": [{"role": "user", "content": prompt}],
+    #     "reasoning": {
+    #         "enabled": False
+    #     },
+    #     "temperature": 0.3,
+    # }
 
-    resp = requests.post(url, headers=headers, json=payload)
+    api_start = time.time()
+
+    resp = requests.post(
+        url,
+        headers=headers,
+        json=payload,
+        timeout=60,
+    )
+
+    print(
+        f"togetherai API call (network): "
+        f"{time.time() - api_start:.2f}s"
+    )
+
+    print(f"togetherai response status: {resp.status_code}")
+    print(f"togetherai response body: {resp.text[:500]}")
+
     resp.raise_for_status()
+
+    parse_start = time.time()
 
     data = resp.json()
 
-    raw = data["choices"][0]["message"]["content"]
-    clean = re.sub(r"```json|```", "", raw).strip()
-    clean = re.sub(r'("temp_max_f"\s*:\s*)([0-9.]+)(°F)', r'\1"\2\3"', clean)
-    clean = re.sub(r'("temp_min_f"\s*:\s*)([0-9.]+)(°F)', r'\1"\2\3"', clean)
-    clean = re.sub(r'("uv_index"\s*:\s*)([0-9.]+)(?!")', r'\1"\2"', clean)
+    message = data["choices"][0]["message"]
+
+    raw = message.get("content") or ""
+
+    if not raw:
+        print("Together model returned no content")
+        print(
+            "Reasoning preview:",
+            str(message.get("reasoning", ""))[:300]
+        )
+
+        return {
+            "error": "Model returned no final content",
+            "raw": ""
+        }
+
+    clean = re.sub(
+        r"```json|```",
+        "",
+        raw
+    ).strip()
 
     try:
-        return json.loads(clean)
+        result = json.loads(clean)
+
     except json.JSONDecodeError:
-        print("[groq] LLM returned invalid JSON preview:", (clean or "")[:500])
-        return {"error": "LLM returned invalid JSON", "raw": clean}
+        print(
+            "Together LLM returned invalid JSON preview:",
+            clean[:500]
+        )
+
+        return {
+            "error": "LLM returned invalid JSON",
+            "raw": clean
+        }
+
+
+    risk_by_iso = {
+        item["date"]: item["risk"]
+        for item in dataset
+    }
+
+    for insight in result.get("daily_insights", []):
+
+        iso_date = insight.get("iso_date")
+
+        if iso_date in risk_by_iso:
+            insight["risk"] = risk_by_iso[iso_date]
+
+    print(
+        f"togetherai response parsing & cleaning: "
+        f"{time.time() - parse_start:.2f}s"
+    )
+
+    print(
+        f"togetherai total time: "
+        f"{time.time() - overall_start:.2f}s"
+    )
+
+    return result
 
 
 def _format_temp_value(val: Optional[Any]) -> Optional[str]:
@@ -421,24 +632,24 @@ def _format_iso_to_label(iso_date: str) -> str:
 
 
 def prepare_daily_insight(
-    summary_item: Dict[str, Any], ai_item: Dict[str, Any]
+    summary_item: Optional[DailySummary], ai_item: Dict[str, Any]
 ) -> Dict[str, Any]:
     """Combine a summary (from build_daily_summary) and an AI daily_insight into a UI-ready dict."""
-    s = summary_item or {}
+    s = summary_item
     a = ai_item or {}
     temp_max = _format_temp_value(
-        s.get("temp_max_f") if s.get("temp_max_f") is not None else a.get("temp_max_f")
+        s.temp_max_f if s is not None else a.get("temp_max_f")
     )
     temp_min = _format_temp_value(
-        s.get("temp_min_f") if s.get("temp_min_f") is not None else a.get("temp_min_f")
+        s.temp_min_f if s is not None else a.get("temp_min_f")
     )
-    uv = a.get("uv_index") or s.get("uv_index")
+    uv = a.get("uv_index") or (s.uv_index if s is not None else None)
     uv_str = str(uv) if uv is not None else ""
-    signals = s.get("risk_signals", [])
+    signals = s.risk_signals if s is not None else []
     emoji = signals_to_emoji(signals)
     risk = strip_emoji(a.get("risk", ""))
     recommendation = strip_emoji(a.get("recommendation", ""))
-    s_date = s.get("date")
+    s_date = s.date if s is not None else None
     iso_from_ai = a.get("iso_date")
     if isinstance(iso_from_ai, str) and iso_from_ai:
         try:
@@ -464,35 +675,30 @@ def prepare_daily_insight(
 
 
 def prepare_report_for_ui(
-    summary: List[Dict[str, Any]], analysis: Dict[str, Any]
+    summary: List[DailySummary], analysis: Dict[str, Any]
 ) -> Dict[str, Any]:
-    """Return a copy of `analysis` where each daily_insight is augmented with summary data and UI fields.
-    - `summary` is the list returned by `build_daily_summary()`.
-    - `analysis` is the LLM result (weekly_summary, daily_insights, general_tips).
-    """
-    summary_by_iso: Dict[str, Dict[str, Any]] = {}
-    md_map: Dict[str, Dict[str, Any]] = {}
+    """Return a copy of `analysis` where each daily_insight is augmented with summary data and UI fields."""
+    summary_by_iso: Dict[str, DailySummary] = {}
+    md_map: Dict[str, DailySummary] = {}
     for s in summary or []:
-        iso = s.get("date")
-        if isinstance(iso, str):
-            summary_by_iso[iso] = s
-            try:
-                md_map[datetime.fromisoformat(iso).strftime("%b %d")] = s
-            except Exception:
-                pass
+        iso = s.date
+        summary_by_iso[iso] = s
+        try:
+            md_map[datetime.fromisoformat(iso).strftime("%b %d")] = s
+        except Exception:
+            pass
 
     out: Dict[str, Any] = {
         "weekly_summary": strip_emoji(analysis.get("weekly_summary", "")),
         "daily_insights": [],
-        "general_tips": [strip_emoji(t) for t in analysis.get("general_tips", [])],
     }
 
     for a in analysis.get("daily_insights", []):
-        si: Optional[Dict[str, Any]] = summary_by_iso.get(a.get("iso_date", ""))
+        si: Optional[DailySummary] = summary_by_iso.get(a.get("iso_date", ""))
         if not si:
             m = re.search(r"[A-Za-z]{3} \d{1,2}", a.get("date", ""))
             if m:
                 si = md_map.get(m.group(0))
-        out["daily_insights"].append(prepare_daily_insight(si or {}, a))
+        out["daily_insights"].append(prepare_daily_insight(si, a))
 
     return out

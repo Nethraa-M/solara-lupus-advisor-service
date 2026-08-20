@@ -8,9 +8,9 @@ DEFAULT_PAGE_SIZE = 20
 MAX_PAGE_SIZE = 100
 
 
-def get_paginated_papers(page: int = 1, page_size: int = DEFAULT_PAGE_SIZE) -> Dict[str, Any]:
+def get_paginated_papers(page: int = 1, page_size: int = DEFAULT_PAGE_SIZE, search: str = "") -> Dict[str, Any]:
     """
-    Retrieve paginated research papers from database.
+    Retrieve paginated research papers from database with optional search.
     """
     if page < 1:
         page = 1
@@ -23,17 +23,15 @@ def get_paginated_papers(page: int = 1, page_size: int = DEFAULT_PAGE_SIZE) -> D
     offset = (page - 1) * page_size
     
     # Fetch papers and total count from database
-    papers = db.get_articles(limit=page_size, offset=offset)
-    total_count = db.get_articles_count()
+    papers = db.get_articles(limit=page_size, offset=offset, search=search)
+    total_count = db.get_articles_count(search=search)
     
     if papers is None:
         raise Exception("Failed to get papers from database")
     
-    # Process and transform papers
     papers_list = _transform_papers(papers)
     
-    # Calculate total pages
-    total_pages = (total_count + page_size - 1)
+    total_pages = (total_count + page_size - 1) // page_size
     
     pagination = {
         "page": page,
@@ -58,7 +56,6 @@ def _transform_papers(papers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     
     papers_list = []
     for paper in papers:
-        # Parse JSON fields if they are strings
         for json_field in json_fields:
             if json_field in paper and isinstance(paper[json_field], str):
                 try:
@@ -66,12 +63,10 @@ def _transform_papers(papers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 except (json.JSONDecodeError, TypeError):
                     pass
         
-        # Convert publication_date to ISO string
         if 'publication_date' in paper and paper['publication_date']:
             if isinstance(paper['publication_date'], (date, datetime)):
                 paper['publication_date'] = paper['publication_date'].isoformat()
         
-        # Remove internal timestamp fields
         paper.pop('created_at', None)
         paper.pop('updated_at', None)
         

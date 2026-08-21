@@ -390,6 +390,12 @@ def togetherai(
     city: str = "your area"
 ) -> Dict[str, Any]:
 
+    if not summary:
+        return {
+            "weekly_summary": "No days exceed your current weather alert settings.",
+            "daily_insights": []
+        }
+
     overall_start = time.time()
 
     url = "https://api.together.ai/v1/chat/completions"

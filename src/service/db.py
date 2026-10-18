@@ -29,7 +29,7 @@ def paper_exists(paper_id: str) -> bool:
     
     try:
         cur = conn.cursor()
-        cur.execute("SELECT 1 FROM research_papers WHERE paper_id = %s", (paper_id,))
+        cur.execute("SELECT 1 FROM research_papers_test WHERE paper_id = %s", (paper_id,))
         result = cur.fetchone()
         cur.close()
         conn.close()
@@ -49,7 +49,7 @@ def save_paper(paper: ResearchPaper) -> bool:
     try:
         cur = conn.cursor()
         query = """
-            INSERT INTO research_papers 
+            INSERT INTO research_papers_test 
             (paper_id, title, url, abstract, publication_date, authors,
              publication_types, venue, citation_count, influential_citation_count, ai_summary, key_findings, 
              discussion_points, tags)
@@ -109,7 +109,7 @@ def get_articles(limit: int = 10, offset: int = 0, search: str = "") -> Optional
     
     try:
         cur = conn.cursor()
-        query = "SELECT * FROM research_papers"
+        query = "SELECT * FROM research_papers_test"
         params = []
         
         if search.strip():
@@ -147,7 +147,7 @@ def get_articles_count(search: str = "") -> int:
     
     try:
         cur = conn.cursor()
-        query = "SELECT COUNT(*) FROM research_papers"
+        query = "SELECT COUNT(*) FROM research_papers_test"
         params = []
         
         if search.strip():

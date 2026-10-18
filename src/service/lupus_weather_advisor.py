@@ -2,7 +2,7 @@ import os
 import json
 import requests
 from dataclasses import dataclass, asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from collections import defaultdict
 import statistics
 import re
@@ -15,6 +15,54 @@ COLD_RISK = 32
 VERY_COLD_RISK = COLD_RISK - 10
 HOT_RISK = 85
 LOW_CLOUD = 40
+
+
+def get_risk_window(times, values, threshold, risk_type):
+    """Return separate approximate local-time intervals for risky hourly samples.
+
+    Each qualifying sample represents its following hour. Nonqualifying or
+    missing hours separate intervals; these are not medical safety boundaries.
+    The string/null return type is retained for existing API clients.
+    """
+    if risk_type not in ("uv", "cold", "heat"):
+        raise ValueError("Invalid risk type: expected uv, cold, or heat")
+    if len(times) != len(values):
+        raise ValueError("Times and values must have matching lengths")
+
+    risky_hours = set()
+    for t, value in zip(times, values):
+        if value is None:
+            continue
+        is_risky = (value <= threshold) if risk_type == "cold" else (value >= threshold)
+        if is_risky:
+            risky_hours.add(datetime.fromisoformat(t.replace(" ", "T")))
+    if not risky_hours:
+        return None
+
+    hours = sorted(risky_hours)
+    intervals = []
+    start = previous = hours[0]
+    for current in hours[1:]:
+        if current - previous != timedelta(hours=1):
+            intervals.append((start, previous + timedelta(hours=1)))
+            start = current
+        previous = current
+    intervals.append((start, previous + timedelta(hours=1)))
+
+    def clock(dt):
+        return dt.strftime("%I:%M %p").lstrip("0")
+
+    labels = []
+    for start, end in intervals:
+        end_label = clock(end)
+        if end.date() != start.date():
+            if end.date() == start.date() + timedelta(days=1):
+                end_label = ("midnight" if end.hour == 0 and end.minute == 0
+                             else clock(end)) + " (next day)"
+            else:
+                end_label += f" ({end.date().isoformat()})"
+        labels.append(f"{clock(start)} to {end_label}")
+    return "; ".join(labels)
 
 
 @dataclass
@@ -37,6 +85,10 @@ class DailySummary:
     temp_min_time: str
     cloud_cover_percent: float
     risk_signals: List[str]
+    uv_risk_window: Optional[str] = None
+    cold_risk_window: Optional[str] = None
+    heat_risk_window: Optional[str] = None
+    very_cold_risk_window: Optional[str] = None
 
 
 def get_weatherapi_weather(
@@ -151,7 +203,7 @@ def build_daily_summary_om(
         except Exception:
             temp_min_time = temp_min_ts
         risk_signals = []
-        if uv_max >= uv_risk:
+        if uv_max_val >= uv_risk:
             risk_signals.append("uv_exposure")
         if temp_min <= very_cold_risk:
             risk_signals.append("very_cold")
@@ -159,10 +211,22 @@ def build_daily_summary_om(
             risk_signals.append("cold_stress")
         if temp_max >= hot_risk:
             risk_signals.append("heat_stress")
-        if cloud_at_uv_peak <= LOW_CLOUD and uv_max >= uv_risk:
+        if cloud_at_uv_peak <= LOW_CLOUD and uv_max_val >= uv_risk:
             risk_signals.append("direct_sun_exposure")
         if not risk_signals:
             continue
+        uv_window = get_risk_window(
+            [t for _, t in uv_pairs], [v for v, _ in uv_pairs], uv_risk, "uv"
+        )
+        cold_window = get_risk_window(
+            [t for _, t in temp_pairs], [v for v, _ in temp_pairs], cold_risk, "cold"
+        )
+        very_cold_window = get_risk_window(
+            [t for _, t in temp_pairs], [v for v, _ in temp_pairs], very_cold_risk, "cold"
+        )
+        heat_window = get_risk_window(
+            [t for _, t in temp_pairs], [v for v, _ in temp_pairs], hot_risk, "heat"
+        )
         summary.append(
             DailySummary(
                 date=date,
@@ -174,6 +238,10 @@ def build_daily_summary_om(
                 temp_min_time=temp_min_time,
                 cloud_cover_percent=cloud_avg,
                 risk_signals=risk_signals,
+                uv_risk_window=uv_window,
+                cold_risk_window=cold_window,
+                heat_risk_window=heat_window,
+                very_cold_risk_window=very_cold_window,
             )
         )
     print(f"build_daily_summary_om: {time.time() - start:.2f}s")
@@ -258,7 +326,7 @@ def signals_to_risk_text(risk_signals: List[str]) -> str:
         return "Strong sun exposure and high temperatures that may increase fatigue"
 
     if has_uv and has_direct_sun and (has_cold or has_very_cold):
-        return "Strong sun exposure and cold morning temperatures"
+        return "Strong sun exposure and cold temperatures"
 
     if has_uv and has_direct_sun:
         return "Strong sun exposure"
@@ -267,10 +335,10 @@ def signals_to_risk_text(risk_signals: List[str]) -> str:
         return "Elevated UV exposure and high temperatures that may increase fatigue"
 
     if has_uv and (has_cold or has_very_cold):
-        return "Elevated UV exposure and cold morning temperatures"
+        return "Elevated UV exposure and cold temperatures"
 
     if has_heat and (has_cold or has_very_cold):
-        return "Cold morning temperatures and high daytime temperatures"
+        return "Cold temperatures and high daytime temperatures"
 
     if has_uv:
         return "Elevated UV exposure"
@@ -279,10 +347,10 @@ def signals_to_risk_text(risk_signals: List[str]) -> str:
         return "High temperatures that may increase fatigue"
 
     if has_very_cold:
-        return "Very cold morning temperatures"
+        return "Very cold temperatures"
 
     if has_cold:
-        return "Cold morning temperatures"
+        return "Cold temperatures"
 
     return ""
 
@@ -355,7 +423,7 @@ def build_daily_summary(
             temp_min_time = temp_min_ts
 
         risk_signals = []
-        if uv_max >= uv_risk:
+        if uv_max_val >= uv_risk:
             risk_signals.append("uv_exposure")
         if temp_min <= very_cold_risk:
             risk_signals.append("very_cold")
@@ -363,11 +431,23 @@ def build_daily_summary(
             risk_signals.append("cold_stress")
         if temp_max >= hot_risk:
             risk_signals.append("heat_stress")
-        if cloud_avg <= LOW_CLOUD and uv_max >= uv_risk:
+        if cloud_avg <= LOW_CLOUD and uv_max_val >= uv_risk:
             risk_signals.append("direct_sun_exposure")
         if not risk_signals:
             continue
 
+        uv_window = get_risk_window(
+            [t for _, t in uv_pairs], [v for v, _ in uv_pairs], uv_risk, "uv"
+        )
+        cold_window = get_risk_window(
+            [t for _, t in temp_pairs], [v for v, _ in temp_pairs], cold_risk, "cold"
+        )
+        very_cold_window = get_risk_window(
+            [t for _, t in temp_pairs], [v for v, _ in temp_pairs], very_cold_risk, "cold"
+        )
+        heat_window = get_risk_window(
+            [t for _, t in temp_pairs], [v for v, _ in temp_pairs], hot_risk, "heat"
+        )
         summary.append(
             DailySummary(
                 date=date,
@@ -379,6 +459,10 @@ def build_daily_summary(
                 temp_min_time=temp_min_time,
                 cloud_cover_percent=cloud_avg,
                 risk_signals=risk_signals,
+                uv_risk_window=uv_window,
+                cold_risk_window=cold_window,
+                heat_risk_window=heat_window,
+                very_cold_risk_window=very_cold_window,
             )
         )
     print(f"build_daily_summary: {time.time() - start:.2f}s")
@@ -428,6 +512,10 @@ def togetherai(
             "temp_min_f": s.temp_min_f,
             "temp_min_time": s.temp_min_time,
             "risk": signals_to_risk_text(s.risk_signals),
+            "uv_risk_window": s.uv_risk_window,
+            "cold_risk_window": s.cold_risk_window,
+            "very_cold_risk_window": s.very_cold_risk_window,
+            "heat_risk_window": s.heat_risk_window,
         })
 
     prompt_start = time.time()
@@ -443,30 +531,52 @@ IMPORTANT:
 - Do NOT infer additional risks from temperature, UV, cloud cover, or other weather values.
 
 Recommendations:
-- Use at most TWO protective actions per day.
-- Keep each recommendation under 20 words.
-- Start every recommendation with: "You can enjoy time outside if you..."
+- Give practical, relevant advice in one or two short sentences. Include the protective actions needed without a fixed action-count limit.
+- Vary the emphasis naturally across days, such as limiting direct sun, seeking shade, sunscreen, hats, or protective clothing. Do not force variety at the expense of accurate advice.
+- Keep each recommendation concise, preferably under 35 words.
+- Start with a direct action, such as "Wear warm layers if outdoors...". Do not use the fixed opening "You can enjoy time outside if you...".
 - Do not provide a medical diagnosis.
 - Base recommendations only on the provided risk and time-of-day information.
 - Do not mention heat precautions unless the provided risk includes high temperatures.
 - For UV or sun risks, use strategies such as: SPF 50 sunscreen, wide-brim hat, seeking shade, limiting time outdoors during peak sun, avoiding peak sun hours, protective clothing.
-- For cold risks, warm layers may ONLY be recommended if the risk contains "Cold morning temperatures" or "Very cold morning temperatures".
+- For cold risks, warm layers may ONLY be recommended if the risk mentions cold temperatures.
 
 Time rules:
-- For UV or sun risks, use uv_max_time.
-- Every UV/sun recommendation MUST include the exact provided uv_max_time phrase.
-- Do NOT invent exact clock ranges such as "12 PM to 4 PM".
-- For cold risks, reference the morning.
+- Use the supplied uv_risk_window boundaries for UV risks when it is not null, with only the wording simplifications below.
+- For cold risks, include every interval in cold_risk_window; if very_cold_risk_window is present, highlight it as an extra-cold subset, not a replacement for the other cold periods.
+- Semicolon-separated windows are distinct periods. Preserve every interval and never bridge the gaps between them.
+- In recommendation text only, simplify intervals that touch a day boundary:
+  - "12:00 AM to 10:00 AM" becomes "before 10 AM".
+  - "9:00 PM to midnight (next day)" becomes "after 9 PM".
+  - Apply this formatting to the actual supplied hours, not just these examples.
+  - These phrases refer only to the displayed date.
+  - Keep separate intervals separate, for example "before 10 AM or after 9 PM".
+  - A full-day interval becomes "throughout the day".
+  - Keep bounded daytime intervals explicit, for example "7 AM to 8 AM".
+- Never describe all cold periods as morning when they include overnight or evening hours.
+- The backend retains the original risk-window fields; simplify only recommendation prose.
+- Accurate time windows take priority over the preferred word limit.
+- Use the supplied heat_risk_window boundaries for heat risks when it is not null, with only the wording simplifications above.
+- If more than one risk applies, prioritize the most important relevant time windows while keeping recommendations concise.
+- Never invent clock times or change which hours the supplied intervals cover; the prose simplifications above are permitted.
+- These windows are approximate hourly-forecast intervals, not precise medical safety boundaries.
+- Do not claim conditions outside a window are automatically safe.
 
 Variety:
 - Do not repeat the same primary strategy on consecutive days.
 - Avoid repeating identical phrases across the week.
 
 Weekly summary:
-- Maximum 2 short sentences.
-- Keep it under 35 words.
-- Explain when the main risks occur.
-- Do NOT introduce risks not present in the provided risk fields.
+- Maximum 2 short sentences and under 35 words.
+- Summarize ALL supplied days and their actual risk windows, not just one representative day.
+- Do not recommend one universal "before" or "after" time when the daily windows differ. Instead, describe the varying windows and tell the user to check each day.
+- If every UV alert starts at the same time, you may state that common start. If end times differ, state the earliest-to-latest end-time range explicitly as variation BETWEEN DAYS, not a continuous alert interval.
+- Example only: for daily UV windows starting at 11 AM and ending at 1 PM, 2 PM, 3 PM, or 4 PM, say "UV alerts begin at 11 AM and end between 1 PM and 4 PM, depending on the day. Check each day's alert window." Use actual dataset times, never copy example times unless they match.
+- If starts also differ or there are split intervals, say the alert periods vary by day and refer to the daily windows; do not merge gaps or invent a common schedule.
+- Do not claim a risk label applies to every day or an entire weekday range unless every included day has that label. For a mix of strong sun and elevated UV labels, use the shared category "UV alerts".
+- Refer to "the forecast period" rather than inventing weekday or date ranges. Say "daily" only if each day of the forecast period is represented; otherwise say "on the listed days".
+- For cold periods, use natural terms such as "overnight and morning" only when supported by the windows, and include evening periods when present. Do not list midnight boundaries unnecessarily.
+- Do NOT introduce risks not present in the provided risk fields, or imply that hours outside alert windows are risk-free.
 
 Output ONLY valid JSON.
 
@@ -492,19 +602,30 @@ Dataset:
         f"{time.time() - prompt_start:.2f}s"
     )
 
-    payload = {
-        "model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.3,
-    }
     # payload = {
-    #     "model": "Qwen/Qwen3.5-9B",
+    #     "model": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
     #     "messages": [{"role": "user", "content": prompt}],
-    #     "reasoning": {
-    #         "enabled": False
-    #     },
     #     "temperature": 0.3,
     # }
+
+    # payload = {
+    #     "model": "meta-models/Muse-Glimmer-30B",
+    #     "messages": [{"role": "user", "content": prompt}],
+    #     "max_tokens": 8000,
+    #     "temperature": 0.3,
+    #     "reasoning": {"enabled": False},
+    #     "stream": False,
+    # }
+
+    payload = {
+        "model": "Qwen/Qwen3.5-9B",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.3,
+        "max_tokens": 2000,
+        "reasoning": {"enabled": False},
+        "stream": False,
+    }
+
 
     api_start = time.time()
 
@@ -528,6 +649,9 @@ Dataset:
     parse_start = time.time()
 
     data = resp.json()
+
+    print("USAGE:", json.dumps(data.get("usage", {}), indent=2))
+
 
     message = data["choices"][0]["message"]
 
@@ -675,6 +799,10 @@ def prepare_daily_insight(
         "temp_min_f": temp_min,
         "temp_max_f": temp_max,
         "uv_index": uv_str,
+        "uv_risk_window": s.uv_risk_window if s is not None else a.get("uv_risk_window"),
+        "cold_risk_window": s.cold_risk_window if s is not None else a.get("cold_risk_window"),
+        "very_cold_risk_window": s.very_cold_risk_window if s is not None else a.get("very_cold_risk_window"),
+        "heat_risk_window": s.heat_risk_window if s is not None else a.get("heat_risk_window"),
         "risk": risk,
         "recommendation": recommendation,
     }

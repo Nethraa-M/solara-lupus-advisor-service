@@ -9,7 +9,7 @@ import re
 import time
 from typing import Optional, List, Dict, Any, Mapping, DefaultDict, cast
 
-# Default lupus environmental thresholds - we will get the uv sensitivity from user profile when we build
+# Default lupus environmental thresholds
 UV_RISK = 4
 COLD_RISK = 32
 VERY_COLD_RISK = COLD_RISK - 10
@@ -18,11 +18,15 @@ LOW_CLOUD = 40
 
 
 def get_risk_window(times, values, threshold, risk_type):
-    """Return separate approximate local-time intervals for risky hourly samples.
+    """Return time windows when weather readings meet the alert threshold.
 
-    Each qualifying sample represents its following hour. Nonqualifying or
-    missing hours separate intervals; these are not medical safety boundaries.
-    The string/null return type is retained for existing API clients.
+    Each reading covers the following hour. Separate windows are kept apart.
+
+    Example:
+        UV readings at 1 PM and 2 PM meet the threshold.
+        Returns: "1:00 PM to 3:00 PM"
+
+    Returns None if no readings qualify.
     """
     if risk_type not in ("uv", "cold", "heat"):
         raise ValueError("Invalid risk type: expected uv, cold, or heat")
@@ -205,11 +209,11 @@ def build_daily_summary_om(
         risk_signals = []
         if uv_max_val >= uv_risk:
             risk_signals.append("uv_exposure")
-        if temp_min <= very_cold_risk:
+        if temp_min_val <= very_cold_risk:
             risk_signals.append("very_cold")
-        elif temp_min <= cold_risk:
+        elif temp_min_val <= cold_risk:
             risk_signals.append("cold_stress")
-        if temp_max >= hot_risk:
+        if temp_max_val >= hot_risk:
             risk_signals.append("heat_stress")
         if cloud_at_uv_peak <= LOW_CLOUD and uv_max_val >= uv_risk:
             risk_signals.append("direct_sun_exposure")
@@ -281,16 +285,31 @@ def reverse_geocode(lat: float, lon: float, timeout: int = 5) -> GeoLocation:
         return GeoLocation(error=str(e))
 
 
+_LOCATION_LABEL_CACHE: Dict[tuple, str] = {}
+
+
 def get_location_label(lat: float, lon: float) -> str:
-    """Return a City, State label for lat/lon, falling back to lat,lon."""
+    """Return a City, State label for lat/lon, falling back to lat,lon.
+
+    Successful lookups are cached by coordinates rounded to about 1 km, so
+    repeat requests skip the Nominatim call. Fallback labels are not cached.
+    """
+    key = (round(lat, 2), round(lon, 2))
+    cached = _LOCATION_LABEL_CACHE.get(key)
+    if cached:
+        return cached
     try:
         geo = reverse_geocode(lat, lon)
         if not geo.error:
+            label = None
             if geo.city and geo.region:
-                return f"{geo.city}, {geo.region}"
-            if geo.display_name:
+                label = f"{geo.city}, {geo.region}"
+            elif geo.display_name:
                 parts = [p.strip() for p in geo.display_name.split(",")]
-                return ", ".join(parts[:2]) if len(parts) >= 2 else geo.display_name
+                label = ", ".join(parts[:2]) if len(parts) >= 2 else geo.display_name
+            if label:
+                _LOCATION_LABEL_CACHE[key] = label
+                return label
     except Exception:
         pass
     return f"{lat},{lon}"
@@ -425,11 +444,11 @@ def build_daily_summary(
         risk_signals = []
         if uv_max_val >= uv_risk:
             risk_signals.append("uv_exposure")
-        if temp_min <= very_cold_risk:
+        if temp_min_val <= very_cold_risk:
             risk_signals.append("very_cold")
-        elif temp_min <= cold_risk:
+        elif temp_min_val <= cold_risk:
             risk_signals.append("cold_stress")
-        if temp_max >= hot_risk:
+        if temp_max_val >= hot_risk:
             risk_signals.append("heat_stress")
         if cloud_avg <= LOW_CLOUD and uv_max_val >= uv_risk:
             risk_signals.append("direct_sun_exposure")
@@ -469,7 +488,194 @@ def build_daily_summary(
     return summary
 
 
-def togetherai(
+def _window_intervals(window):
+    """Parse backend windows into minutes since local midnight."""
+    intervals = []
+    for part in (window or "").split(";"):
+        if not part.strip():
+            continue
+        start, end = part.strip().split(" to ", 1)
+        def minutes(value):
+            dt = datetime.strptime(value.strip(), "%I:%M %p")
+            return dt.hour * 60 + dt.minute
+        intervals.append((minutes(start), 1440 if end == "midnight (next day)" else minutes(end)))
+    return intervals
+
+
+def _readable_window(window):
+    def clock(value):
+        return datetime(2000, 1, 1, (value // 60) % 24, value % 60).strftime("%I:%M %p").lstrip("0").replace(":00", "")
+    phrases = []
+    for start, end in _window_intervals(window):
+        if (start, end) == (0, 1440):
+            phrases.append("throughout the day")
+        elif start == 0:
+            phrases.append(f"before {clock(end)}")
+        elif end == 1440:
+            phrases.append(f"after {clock(start)}")
+        else:
+            phrases.append(f"from {clock(start)} to {clock(end)}")
+    return " or ".join(phrases)
+
+
+def recommendation_draft(item):
+    """Readable fallback; used only if AI wording fails validation."""
+    clauses = []
+    for field, action in (
+        ("uv_risk_window", "Limit direct sun and use sun protection"),
+        ("cold_risk_window", "Wear warm layers if outdoors"),
+        ("heat_risk_window", "Limit exertion and take cooling breaks"),
+    ):
+        if item.get(field):
+            clauses.append(f"{action} {_readable_window(item[field])}.")
+    if item.get("very_cold_risk_window"):
+        clauses.append(f"Take extra care to keep warm {_readable_window(item['very_cold_risk_window'])}.")
+    return " ".join(clauses)
+
+
+# Supported AI phrasing: from 1 PM to 2 PM, between 1 and 2 PM,
+# 1–2 PM, before/after, midnight-bounded ranges, and throughout the day.
+_CLOCK = r"(?:1[0-2]|0?[1-9])(?::[0-5][0-9])?"
+_TIME_PHRASE = re.compile(
+    rf"\b(?:(?P<edge>before|after)\s+(?P<edge_time>{_CLOCK})\s*(?P<edge_ap>AM|PM)\b"
+    rf"|(?:(?:from|between|during)\s+)?(?P<start>{_CLOCK})\s*(?P<start_ap>AM|PM)?\s*(?:to|and|[-–—])\s*(?P<end>{_CLOCK})\s*(?P<end_ap>AM|PM)\b"
+    rf"|(?:(?:from|between|during)\s+)?midnight\s+(?:to|and|[-–—])\s+(?P<mid_end>{_CLOCK})\s*(?P<mid_end_ap>AM|PM)\b"
+    rf"|(?:(?:from|between|during)\s+)?(?P<mid_start>{_CLOCK})\s*(?P<mid_start_ap>AM|PM)\s*(?:to|and|[-–—])\s*midnight\b"
+    r"|(?P<full>throughout the day))", re.I
+)
+
+
+def _phrase_interval(match):
+    def minutes(value, ap):
+        hour, _, minute = value.partition(":")
+        return (int(hour) % 12 + (12 if ap.upper() == "PM" else 0)) * 60 + int(minute or 0)
+    if match.group("full"):
+        return (0, 1440)
+    if match.group("mid_end"):
+        return (0, minutes(match.group("mid_end"), match.group("mid_end_ap")))
+    if match.group("mid_start"):
+        return (minutes(match.group("mid_start"), match.group("mid_start_ap")), 1440)
+    if match.group("edge"):
+        value = minutes(match.group("edge_time"), match.group("edge_ap"))
+        return (0, value) if match.group("edge").lower() == "before" else (value, 1440)
+    ap = match.group("end_ap")
+    return (minutes(match.group("start"), match.group("start_ap") or ap), minutes(match.group("end"), ap))
+
+
+def render_recommendation(item, candidate):
+    """Validate time spans against the risk discussed in each sentence.
+
+    Conservative format checks are not full semantic or clinical validation.
+    Accepted AI prose is returned unchanged; no windows are inserted into it.
+    """
+    text = candidate.strip() if isinstance(candidate, str) else ""
+    reasons = []
+    expected = {
+        "uv": set(_window_intervals(item.get("uv_risk_window"))),
+        "cold": set(_window_intervals(item.get("cold_risk_window"))) | set(_window_intervals(item.get("very_cold_risk_window"))),
+        "heat": set(_window_intervals(item.get("heat_risk_window"))),
+    }
+    patterns = {
+        "uv": r"\b(?:sun\w*|shade|UV|SPF|hat|protective clothing)\b",
+        "cold": r"\b(?:warm\w*|layers?|cold\w*)\b",
+        "heat": r"\b(?:cool\w*|heat|hot|exertion|hydration)\b",
+    }
+    seen = {kind: set() for kind in expected}
+    if not text:
+        reasons.append("missing recommendation")
+    for clause in re.split(r"[.!?;]+\s*", text):
+        if not clause:
+            continue
+        matches = list(_TIME_PHRASE.finditer(clause))
+        kinds = [kind for kind, pattern in patterns.items() if re.search(pattern, clause, re.I)]
+        if matches:
+            if len(kinds) != 1:
+                reasons.append("time must belong to one identifiable risk per sentence")
+            else:
+                kind = kinds[0]
+                for match in matches:
+                    interval = _phrase_interval(match)
+                    if interval not in expected[kind]:
+                        reasons.append(f"time does not match {kind} window")
+                    else:
+                        seen[kind].add(interval)
+        remainder = _TIME_PHRASE.sub("", clause)
+        remainder = re.sub(r"\bSPF\s*50\b", "", remainder, flags=re.I)
+        if re.search(r"[0-9{}]|\b(?:AM|PM|noon|midnight|morning|afternoon|evening|night|overnight|before|after|outside|until|only|strictly|safe|safest|risk-free|guarantee\w*|daily|today|tomorrow|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\b", remainder, re.I):
+            reasons.append("unsupported time or restrictive wording")
+        if any(not expected[kind] for kind in kinds):
+            reasons.append("precaution for absent alert category")
+    for kind, intervals in expected.items():
+        if intervals and seen[kind] != intervals:
+            reasons.append(f"missing or incomplete {kind} times")
+    if len(text.split()) > 80:
+        reasons.append("too long")
+    reasons = list(dict.fromkeys(reasons))
+    print(f"recommendation date={item.get('date', 'unknown')} source={'fallback' if reasons else 'ai'} reason={'; '.join(reasons) or 'accepted'}")
+    return recommendation_draft(item) if reasons else text
+
+
+def build_python_fallback(summary: List[DailySummary]) -> Dict[str, Any]:
+    """Build a complete response from existing weather summaries, without AI.
+
+    This handles AI unavailability, not weather-provider failure. It must receive
+    the same successfully calculated weather summaries as the normal AI path.
+    """
+    if not summary:
+        return {
+            "weekly_summary": "No days exceed your current weather alert settings.",
+            "daily_insights": [],
+        }
+    daily = []
+    has_uv = has_cold = has_heat = False
+    for day in summary:
+        item = asdict(day)
+        risk = signals_to_risk_text(day.risk_signals)
+        daily.append({
+            "iso_date": day.date,
+            "risk": risk,
+            "recommendation": recommendation_draft(item),
+        })
+        has_uv = has_uv or bool(day.uv_risk_window)
+        has_cold = has_cold or bool(day.cold_risk_window or day.very_cold_risk_window)
+        has_heat = has_heat or bool(day.heat_risk_window)
+    actions = []
+    if has_uv:
+        actions.append("use sun protection")
+    if has_cold:
+        actions.append("dress warmly during cold periods")
+    if has_heat:
+        actions.append("take cooling breaks during heat alerts")
+    if actions:
+        advice = actions[0] if len(actions) == 1 else ", ".join(actions[:-1]) + " and " + actions[-1]
+        weekly = f"For the listed days, {advice}. Check each day's alert times when planning outdoor activities."
+    else:
+        weekly = "Review the listed weather alerts when planning outdoor activities."
+    return {"weekly_summary": weekly, "daily_insights": daily}
+
+
+def togetherai(summary: List[DailySummary], city: str = "your area") -> Dict[str, Any]:
+    """Keep normal AI behavior; return Python advice if the AI service fails."""
+    if not summary:
+        return build_python_fallback(summary)
+    if not os.getenv("TOGETHER_API_KEY"):
+        print("togetherai source=python_fallback reason=missing_api_key")
+        return build_python_fallback(summary)
+    try:
+        result = _togetherai_request(summary, city)
+        if not isinstance(result, dict) or result.get("error"):
+            raise ValueError("unusable AI response")
+        if not isinstance(result.get("weekly_summary"), str) or not result["weekly_summary"].strip():
+            raise ValueError("missing weekly summary")
+        if not isinstance(result.get("daily_insights"), list):
+            raise ValueError("missing daily insights")
+        return result
+    except (requests.exceptions.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
+        print(f"togetherai source=python_fallback reason={type(exc).__name__}")
+        return build_python_fallback(summary)
+
+
+def _togetherai_request(
     summary: List[DailySummary],
     city: str = "your area"
 ) -> Dict[str, Any]:
@@ -505,18 +711,15 @@ def togetherai(
     for s in summary:
         dataset.append({
             "date": s.date,
-            "uv_index": s.uv_index,
-            "uv_max_time": s.uv_max_time,
-            "temp_max_f": s.temp_max_f,
-            "temp_max_time": s.temp_max_time,
-            "temp_min_f": s.temp_min_f,
-            "temp_min_time": s.temp_min_time,
             "risk": signals_to_risk_text(s.risk_signals),
             "uv_risk_window": s.uv_risk_window,
             "cold_risk_window": s.cold_risk_window,
             "very_cold_risk_window": s.very_cold_risk_window,
             "heat_risk_window": s.heat_risk_window,
         })
+
+    for item in dataset:
+        item["recommendation_draft"] = recommendation_draft(item)
 
     prompt_start = time.time()
 
@@ -526,57 +729,26 @@ You are a supportive assistant helping lupus patients plan their week in {city}.
 The risk for each day has already been calculated by the backend.
 
 IMPORTANT:
-- Copy the provided risk EXACTLY.
-- Do NOT rewrite, shorten, summarize, or reinterpret the risk.
-- Do NOT infer additional risks from temperature, UV, cloud cover, or other weather values.
+- Do NOT infer additional risks beyond those supplied in the dataset.
 
-Recommendations:
-- Give practical, relevant advice in one or two short sentences. Include the protective actions needed without a fixed action-count limit.
-- Vary the emphasis naturally across days, such as limiting direct sun, seeking shade, sunscreen, hats, or protective clothing. Do not force variety at the expense of accurate advice.
-- Keep each recommendation concise, preferably under 35 words.
-- Start with a direct action, such as "Wear warm layers if outdoors...". Do not use the fixed opening "You can enjoy time outside if you...".
-- Do not provide a medical diagnosis.
-- Base recommendations only on the provided risk and time-of-day information.
-- Do not mention heat precautions unless the provided risk includes high temperatures.
-- For UV or sun risks, use strategies such as: SPF 50 sunscreen, wide-brim hat, seeking shade, limiting time outdoors during peak sun, avoiding peak sun hours, protective clothing.
-- For cold risks, warm layers may ONLY be recommended if the risk mentions cold temperatures.
-
-Time rules:
-- Use the supplied uv_risk_window boundaries for UV risks when it is not null, with only the wording simplifications below.
-- For cold risks, include every interval in cold_risk_window; if very_cold_risk_window is present, highlight it as an extra-cold subset, not a replacement for the other cold periods.
-- Semicolon-separated windows are distinct periods. Preserve every interval and never bridge the gaps between them.
-- In recommendation text only, simplify intervals that touch a day boundary:
-  - "12:00 AM to 10:00 AM" becomes "before 10 AM".
-  - "9:00 PM to midnight (next day)" becomes "after 9 PM".
-  - Apply this formatting to the actual supplied hours, not just these examples.
-  - These phrases refer only to the displayed date.
-  - Keep separate intervals separate, for example "before 10 AM or after 9 PM".
-  - A full-day interval becomes "throughout the day".
-  - Keep bounded daytime intervals explicit, for example "7 AM to 8 AM".
-- Never describe all cold periods as morning when they include overnight or evening hours.
-- The backend retains the original risk-window fields; simplify only recommendation prose.
-- Accurate time windows take priority over the preferred word limit.
-- Use the supplied heat_risk_window boundaries for heat risks when it is not null, with only the wording simplifications above.
-- If more than one risk applies, prioritize the most important relevant time windows while keeping recommendations concise.
-- Never invent clock times or change which hours the supplied intervals cover; the prose simplifications above are permitted.
-- These windows are approximate hourly-forecast intervals, not precise medical safety boundaries.
-- Do not claim conditions outside a window are automatically safe.
-
-Variety:
-- Do not repeat the same primary strategy on consecutive days.
-- Avoid repeating identical phrases across the week.
+Daily recommendations:
+- Write natural, concise advice using the supplied risks and actual alert times. You may improve recommendation_draft instead of copying it.
+- Use one short sentence per risk category; keep UV, cold, and heat advice in separate sentences so times remain clearly associated with the right risk.
+- Express midnight-to-end windows as "before [end time]" and start-to-midnight windows as "after [start time]", referring to the displayed day. Use "throughout the day" for full-day windows.
+- Express bounded windows as "from [start] to [end]" or "between [start] and [end]". Include AM/PM. Preserve separate intervals using "or"; never merge their gaps.
+- Include the relevant windows accurately, but avoid raw timestamp lists, semicolons, and unnecessary midnight wording. Do not invent or shift any times.
+- Keep all protective action categories from the draft; vary wording naturally. Highlight supplied very-cold periods with extra attention to keeping warm.
+- Never claim precautions are needed only in these windows, that other periods are safe, or that symptoms will be prevented. No diagnoses.
+- Return ordinary text, with no placeholders. Aim for two short sentences when two risk categories apply; use more if required for accuracy.
 
 Weekly summary:
-- Maximum 2 short sentences and under 35 words.
-- Summarize ALL supplied days and their actual risk windows, not just one representative day.
-- Do not recommend one universal "before" or "after" time when the daily windows differ. Instead, describe the varying windows and tell the user to check each day.
-- If every UV alert starts at the same time, you may state that common start. If end times differ, state the earliest-to-latest end-time range explicitly as variation BETWEEN DAYS, not a continuous alert interval.
-- Example only: for daily UV windows starting at 11 AM and ending at 1 PM, 2 PM, 3 PM, or 4 PM, say "UV alerts begin at 11 AM and end between 1 PM and 4 PM, depending on the day. Check each day's alert window." Use actual dataset times, never copy example times unless they match.
-- If starts also differ or there are split intervals, say the alert periods vary by day and refer to the daily windows; do not merge gaps or invent a common schedule.
-- Do not claim a risk label applies to every day or an entire weekday range unless every included day has that label. For a mix of strong sun and elevated UV labels, use the shared category "UV alerts".
-- Refer to "the forecast period" rather than inventing weekday or date ranges. Say "daily" only if each day of the forecast period is represented; otherwise say "on the listed days".
-- For cold periods, use natural terms such as "overnight and morning" only when supported by the windows, and include evening periods when present. Do not list midnight boundaries unnecessarily.
-- Do NOT introduce risks not present in the provided risk fields, or imply that hours outside alert windows are risk-free.
+- Write an actionable overview in at most 2 sentences and 40 words.
+- Consider all supplied days, but do not repeat each day's schedule.
+- Suggest a specific day or period only when there is a clear practical advantage after checking all UV, cold, very-cold, and heat windows. Briefly explain why.
+- If there is no clear advantage, give one shared practical precaution instead of choosing a preferred day.
+- Use only supplied dates and times. Preserve whether an alert starts or ends at a time; never merge separate intervals.
+- Do not generalize one day's schedule to other days or introduce risks absent from the data.
+- Never call a period safe or risk-free. For UV-related plans, remind users to maintain usual daylight sun protection.
 
 Output ONLY valid JSON.
 
@@ -587,7 +759,6 @@ Format:
   "daily_insights": [
     {{
       "iso_date": "YYYY-MM-DD",
-      "risk": "...",
       "recommendation": "..."
     }}
   ]
@@ -649,13 +820,24 @@ Dataset:
     parse_start = time.time()
 
     data = resp.json()
+    if not isinstance(data, dict):
+        raise ValueError("AI response envelope must be an object")
 
     print("USAGE:", json.dumps(data.get("usage", {}), indent=2))
 
 
-    message = data["choices"][0]["message"]
+    if not isinstance(data, dict):
+        raise ValueError("AI response envelope must be an object")
+    choice = data["choices"][0]
+    if not isinstance(choice, dict) or choice.get("finish_reason") in ("length", "content_filter"):
+        raise ValueError("AI response was incomplete or filtered")
+    message = choice["message"]
+    if not isinstance(message, dict):
+        raise ValueError("AI message must be an object")
 
     raw = message.get("content") or ""
+    if not isinstance(raw, str):
+        raise ValueError("AI content must be text")
 
     if not raw:
         print("Together model returned no content")
@@ -690,17 +872,36 @@ Dataset:
         }
 
 
+    if not isinstance(result, dict):
+        raise ValueError("AI content must be a JSON object")
+    if not isinstance(result.get("daily_insights"), list):
+        raise ValueError("AI daily_insights must be a list")
+    # Missing days still use the existing per-day fallback below.
+    # Reject malformed identifiers before building the lookup dictionary.
+    if any(not isinstance(entry, dict) or not isinstance(entry.get("iso_date"), str)
+           for entry in result["daily_insights"]):
+        raise ValueError("Malformed AI daily insight")
+
     risk_by_iso = {
         item["date"]: item["risk"]
         for item in dataset
     }
 
-    for insight in result.get("daily_insights", []):
-
-        iso_date = insight.get("iso_date")
-
-        if iso_date in risk_by_iso:
-            insight["risk"] = risk_by_iso[iso_date]
+    ai_by_date = {
+        insight.get("iso_date"): insight
+        for insight in result.get("daily_insights", [])
+        if isinstance(insight, dict)
+    }
+    result["daily_insights"] = [
+        {
+            "iso_date": item["date"],
+            "risk": risk_by_iso[item["date"]],
+            "recommendation": render_recommendation(
+                item, ai_by_date.get(item["date"], {}).get("recommendation")
+            ),
+        }
+        for item in dataset
+    ]
 
     print(
         f"togetherai response parsing & cleaning: "

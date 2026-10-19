@@ -1,6 +1,7 @@
 from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 import time
+import asyncio
 from src.models.location import Location
 from src.service import lupus_weather_advisor as advisor
 from src.service import lupus_research_advisor as research_advisor
@@ -28,6 +29,10 @@ async def health() -> JSONResponse:
 @app.post("/recommendation")
 async def process_recommendation(location: Location) -> JSONResponse:
     endpoint_start = time.time()
+    # Resolve the city while weather and AI requests run in worker threads.
+    location_task = asyncio.create_task(asyncio.to_thread(
+        advisor.get_location_label, location.latitude, location.longitude
+    ))
     try:
         print(f"recommendation Location - Latitude: {location.latitude}, Longitude: {location.longitude}")
         
@@ -40,8 +45,8 @@ async def process_recommendation(location: Location) -> JSONResponse:
         # Try Open-Meteo first and fall back to WeatherAPI on rate limit
         try:
             om_start = time.time()
-            weather = advisor.get_openmeteo_weather(
-                location.latitude, location.longitude
+            weather = await asyncio.to_thread(
+                advisor.get_openmeteo_weather, location.latitude, location.longitude
             )
             hourly = weather.get("hourly", {})
             if not hourly:
@@ -69,8 +74,8 @@ async def process_recommendation(location: Location) -> JSONResponse:
                 "recommendation Open-Meteo rate-limited — falling back to WeatherAPI"
             )
             wa_start = time.time()
-            weather = advisor.get_weatherapi_weather(
-                location.latitude, location.longitude
+            weather = await asyncio.to_thread(
+                advisor.get_weatherapi_weather, location.latitude, location.longitude
             )
             forecastday = weather.get("forecast", {}).get("forecastday", [])
             if not forecastday:
@@ -88,7 +93,7 @@ async def process_recommendation(location: Location) -> JSONResponse:
         print("recommendation summary before Together AI:", summary)
         
         try:
-            analysis = advisor.togetherai(summary)
+            analysis = await asyncio.to_thread(advisor.togetherai, summary)
             print("recommendation analysis from Together AI:", analysis)
         except Exception as e:
             print(f"ERROR in togetherai: {e}")
@@ -109,9 +114,7 @@ async def process_recommendation(location: Location) -> JSONResponse:
             raise
         
         try:
-            location_label = advisor.get_location_label(
-                location.latitude, location.longitude
-            )
+            location_label = await location_task
             print(f"recommendation location_label: {location_label}")
         except Exception as e:
             print(f"ERROR in get_location_label: {e}")
@@ -131,6 +134,12 @@ async def process_recommendation(location: Location) -> JSONResponse:
         import traceback
         traceback.print_exc()
         return JSONResponse(status_code=500, content=dict(msg=str(e)))
+    finally:
+        # Consume task errors on early returns; an already-running HTTP call
+        # still finishes under the service's existing request timeout.
+        if not location_task.done():
+            location_task.cancel()
+        await asyncio.gather(location_task, return_exceptions=True)
 
 
 @app.get("/research-papers")
